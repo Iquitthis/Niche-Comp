@@ -117,6 +117,8 @@ local settings = {
 	blockRange = 12,
 	blockTail = 40,
 	keyMenu = "B",
+	keyCombo2 = "None",
+	keyCombo3 = "None",
 }
 local localPlayer = playersService.LocalPlayer
 local capture = nil
@@ -148,7 +150,7 @@ end
 
 local RANGES = { blockRange = { 5, 30 }, blockTail = { 0, 150 } }
 local STEPS = { blockRange = 1, blockTail = 5 }
-local KEY_SETTINGS = { "keyBlock", "keyMenu" }
+local KEY_SETTINGS = { "keyBlock", "keyMenu", "keyCombo2", "keyCombo3" }
 
 local keyCodes = nil
 
@@ -1211,6 +1213,68 @@ function AutoBlock.reset()
 	table.clear(AutoBlock.list)
 end
 
+-- Macros: a combo presses its move key, then Q on the next frame (never in the same tick), which is a backdash cancel
+-- while S is held. The keys are real key presses, so the game sees them as the player's own.
+local Macro = { busy = false, down = {} }
+local KEY_CODES = { Two = 0x32, Three = 0x33, Q = 0x51 }
+Macro.combos = {
+	{ key = "keyCombo2", first = "Two", name = "Combo 2" },
+	{ key = "keyCombo3", first = "Three", name = "Combo 3" },
+}
+
+---Press or release one of the macro keys.
+---@param name string
+---@param down boolean
+function Macro.key(name, down)
+	local action = down and keypress or keyrelease
+	if not action then
+		return
+	end
+
+	if not pcall(action, KEY_CODES[name]) then
+		pcall(action, Enum.KeyCode[name])
+	end
+
+	Macro.down[name] = down or nil
+end
+
+---Let go of whatever the macro still holds.
+function Macro.release()
+	for name in pairs(Macro.down) do
+		Macro.key(name, false)
+	end
+end
+
+---Run one combo: the move key, then Q on the next frame, then both are let go of.
+---@param combo table
+function Macro.run(combo)
+	if Macro.busy or NicheComp.dead or selfDown() or (isrbxactive and not isrbxactive()) then
+		return
+	end
+
+	Macro.busy = true
+	if combo.stat then
+		combo.stat.Text = "Running"
+	end
+
+	task.spawn(function()
+		pcall(function()
+			Macro.key(combo.first, true)
+			runService.Heartbeat:Wait()
+			Macro.key("Q", true)
+			Macro.key(combo.first, false)
+			runService.Heartbeat:Wait()
+			Macro.key("Q", false)
+		end)
+
+		Macro.release()
+		Macro.busy = false
+		if combo.stat then
+			combo.stat.Text = "Ready"
+		end
+	end)
+end
+
 -- The menu.
 
 ---Show one page.
@@ -1256,6 +1320,7 @@ function NicheComp.detach()
 
 	AutoBlock.reset()
 	Block.reset(true)
+	Macro.release()
 	for _, connection in ipairs(NicheComp.connections) do
 		connection:Disconnect()
 	end
@@ -1305,7 +1370,8 @@ local function build()
 
 	local pages = {}
 	pages.Combat = addTab(sidebar, window, "Combat", 72)
-	pages.Settings = addTab(sidebar, window, "Settings", 103)
+	pages.Macro = addTab(sidebar, window, "Macro", 103)
+	pages.Settings = addTab(sidebar, window, "Settings", 134)
 
 	local status = frame(sidebar, 7, WINDOW.Y - 41, 118, 31, COLORS.card, 5)
 	outline(status)
@@ -1322,6 +1388,16 @@ local function build()
 	slider(block, 92, "Block Range", "blockRange", 5, 30, 1, " studs")
 	slider(block, 128, "Hold Tail", "blockTail", 0, 150, 5, " ms")
 	NicheComp.blockStat = label(block, "0 blocked", 13, 166, 242, 17, 10, COLORS.dim)
+
+	-- Macro: one card per combo.
+	for index, combo in ipairs(Macro.combos) do
+		local box = card(pages.Macro, combo.name, 10, 18 + (index - 1) * 92, 268, 82)
+		combo.stat = label(box, "Ready", 150, 8, 105, 18, 11, COLORS.on, Enum.FontWeight.Medium)
+		combo.stat.TextXAlignment = Enum.TextXAlignment.Right
+		keybind(box, 37, "Key", combo.key)
+		local text = label(box, "Plays " .. (index + 1) .. ", then Q on the next frame.", 13, 60, 242, 14, 9, COLORS.dim)
+		text.TextWrapped = true
+	end
 
 	-- Settings: how the key acts, and the menu.
 	local mode = card(pages.Settings, "Auto Block Key", 10, 18, 268, 104)
@@ -1404,6 +1480,12 @@ local function build()
 		local name = input.KeyCode.Name
 		if name == settings.keyMenu then
 			setOpen(not window.Visible)
+		end
+
+		for _, combo in ipairs(Macro.combos) do
+			if name == settings[combo.key] then
+				Macro.run(combo)
+			end
 		end
 
 		-- Auto Block's key: in Hold mode it runs Auto Block while it is down, otherwise it switches it on or off.
