@@ -1,4 +1,4 @@
--- Niche Comp: Shove M1, Consecutive Block and Auto Block (M1 swings and M1 uppercuts), plus the backdash-cancel macros.
+-- Niche Comp: Side Dash M1, Shove M1, Consecutive Block and Auto Block (M1 swings and M1 uppercuts), plus the backdash-cancel macros.
 
 if not shared then
 	return warn("No shared, no script.")
@@ -93,6 +93,19 @@ local SHOVE_COOLDOWN = 0.5
 local SHOVE_LIFE = 0.5
 local SHOVE_LOOKAHEAD = 0.1
 local SHOVE_HOLD = 0.04
+-- Side Dash M1: the two animations of a side dash; how old a dash may be when it is first seen and still be answered, and
+-- how long it stays worth answering (a late M1 is only a wasted swing); how long before the same enemy is answered
+-- again; how far ahead an enemy is judged; how much a far dash must face us (the cosine of the angle) and how fast it
+-- may already be running off; how far ahead of a dasher we aim; and how long the click is held.
+local SIDE_IDS = { [10480793962] = true, [10480796021] = true }
+local SIDE_WINDOW = 0.2
+local SIDE_LIFE = 0.4
+local SIDE_COOLDOWN = 0.3
+local SIDE_LOOKAHEAD = 0.1
+local SIDE_AIM = 0.2
+local SIDE_AWAY = 8
+local SIDE_FACE_LEAD = 0.06
+local SIDE_HOLD = 0.04
 local M1_GAP = 0.12
 local M1_RESUME = 0.26
 local CONSEC_ID = 10466974800
@@ -136,6 +149,16 @@ local settings = {
 	holdShove = false,
 	shoveDelay = 0,
 	shoveFace = true,
+	sideM1 = false,
+	keySide = "None",
+	holdSide = false,
+	sideFace = true,
+	sideClose = true,
+	closeRange = 15,
+	closeDelay = 0,
+	sideFar = true,
+	farRange = 40,
+	farDelay = 0,
 	consecBlock = false,
 	keyConsec = "None",
 	holdConsec = false,
@@ -158,6 +181,7 @@ local FEATURES = {
 	{ flag = "shoveM1", name = "Shove M1", short = "Shove", key = "keyShove", hold = "holdShove" },
 	{ flag = "consecBlock", name = "Consecutive Block", short = "Consec", key = "keyConsec", hold = "holdConsec" },
 	{ flag = "autoBlock", name = "Auto Block", short = "Block", key = "keyBlock", hold = "holdMode" },
+	{ flag = "sideM1", name = "Side Dash M1", short = "Side", key = "keySide", hold = "holdSide" },
 }
 local HOLD_OF = {}
 for _, feature in ipairs(FEATURES) do
@@ -194,9 +218,9 @@ for key, value in pairs(settings) do
 	DEFAULTS[key] = value
 end
 
-local RANGES = { shoveDelay = { 0, 150 }, consecLead = { 0, 200 }, blockRange = { 5, 30 }, blockTail = { 0, 150 } }
-local STEPS = { shoveDelay = 5, consecLead = 5, blockRange = 1, blockTail = 5 }
-local KEY_SETTINGS = { "keyShove", "keyConsec", "keyBlock", "keyMenu", "keyCombo2", "keyCombo3" }
+local RANGES = { shoveDelay = { 0, 150 }, consecLead = { 0, 200 }, blockRange = { 5, 30 }, blockTail = { 0, 150 }, closeRange = { 3, 30 }, closeDelay = { 0, 300 }, farRange = { 10, 80 }, farDelay = { 0, 300 } }
+local STEPS = { shoveDelay = 5, consecLead = 5, blockRange = 1, blockTail = 5, closeRange = 1, closeDelay = 5, farRange = 1, farDelay = 5 }
+local KEY_SETTINGS = { "keyShove", "keyConsec", "keyBlock", "keySide", "keyMenu", "keyCombo2", "keyCombo3" }
 
 local keyCodes = nil
 
@@ -752,6 +776,7 @@ local Block = { holding = false, holds = {}, pausedUntil = 0 }
 local AutoBlock = { list = {}, count = 0 }
 local Shove = { list = {}, again = {}, count = 0, lag = "none yet" }
 local Consec = { list = {}, count = 0 }
+local SideDash = { list = {}, count = 0, lag = "none yet" }
 
 ---Press or let go of block to match the holds.
 ---@param now number
@@ -893,6 +918,7 @@ function Enemies.add(model)
 
 			record.listened[source] = true
 			table.insert(record.connections, source.AnimationPlayed:Connect(function(track)
+				NicheComp.guard("sidedash", SideDash.onTrack, record, track)
 				NicheComp.guard("animation", Shove.onTrack, record, track)
 				NicheComp.guard("consec", Consec.onTrack, record, track)
 				NicheComp.guard("autoblock", AutoBlock.onTrack, record, track)
@@ -909,6 +935,8 @@ function Enemies.add(model)
 		table.insert(record.connections, model.DescendantAdded:Connect(function(instance)
 			if instance.Name == "Shove" then
 				NicheComp.guard("shovemarker", Shove.onMarker, record, instance)
+			elseif instance.Name == "SideDash" and instance.Parent == model then
+				NicheComp.guard("sidemarker", SideDash.onMarker, record, instance)
 			elseif instance.Name == "M1ing" and instance.Parent == model then
 				NicheComp.guard("marker", AutoBlock.onMarker, record, instance)
 			end
@@ -937,6 +965,12 @@ function Enemies.remove(model)
 	for index = #Shove.list, 1, -1 do
 		if Shove.list[index].record == record then
 			table.remove(Shove.list, index)
+		end
+	end
+
+	for index = #SideDash.list, 1, -1 do
+		if SideDash.list[index].record == record then
+			table.remove(SideDash.list, index)
 		end
 	end
 
@@ -1111,10 +1145,13 @@ local function faceApply()
 	end
 end
 
----Turn to the shover for the swing and keep facing it for a moment.
+---Turn to the shover (or the dasher) for the swing and keep facing it for a moment. `flag` is the setting that allows
+---it, and `lead` how far ahead of a dasher to aim.
 ---@param record table
-local function shoveTurn(record, lead)
-	if not settings.shoveFace then
+---@param lead number?
+---@param flag string?
+local function shoveTurn(record, lead, flag)
+	if not settings[flag or "shoveFace"] then
 		return
 	end
 
@@ -1336,6 +1373,273 @@ function Shove.reset()
 		Shove.face.untilAt = 0
 		faceApply()
 	end
+end
+
+-- Side Dash M1. A fighter that side dashes is answered with an M1 on the very frame it is seen. Three signals find a
+-- dash and whichever shows first answers: the animation event, the dash marker the game puts in the fighter, and a
+-- read of the playing animations and the marker of every enemy in reach, made each frame before the physics step, so a
+-- dash is found even when no event fired. Nothing else counts: running, strafing and walking up are not side dashes,
+-- and are never answered. The dash is judged where the enemy will be a moment from now. Close mode answers every dash
+-- (it is going around us); far mode only one that faces us and is not already running off. Each mode has its own delay,
+-- counted from the start of the dash, so 0 ms is the same frame. The click goes out through our own block after we
+-- have turned toward the dasher, a little ahead of where it is going.
+
+---A dash is answered once. The track of an animation the game plays again is the same object, so it is forgotten a
+---moment after it stops, and the next dash is seen as a new one.
+---@param record table
+---@param track AnimationTrack
+local function sideFinished(record, track)
+	record.sideDone = record.sideDone or setmetatable({}, { __mode = "k" })
+	record.sideDone[track] = true
+	pcall(function()
+		local connection
+		connection = track.Stopped:Connect(function()
+			connection:Disconnect()
+			task.delay(0.3, function()
+				record.sideDone[track] = nil
+			end)
+		end)
+	end)
+end
+
+---The zone a dash is in and how long it waits there, judged where the enemy will be a moment from now. Nil when it is
+---in neither zone, or it is a far dash that is not coming at us.
+---@param record table
+---@param myPos Vector3
+---@return string?, number, number zone, delay in seconds, distance
+local function sideZone(record, myPos)
+	local toMe = (myPos - record.root.Position) * FLAT
+	local velocity = record.root.AssemblyLinearVelocity * FLAT
+	local ahead = (myPos - (record.root.Position + velocity * SIDE_LOOKAHEAD)) * FLAT
+	local distance = math.min(toMe.Magnitude, ahead.Magnitude)
+
+	if settings.sideClose and distance <= settings.closeRange then
+		return "close", settings.closeDelay / 1000, distance
+	end
+
+	if settings.sideFar and distance <= settings.farRange then
+		-- Far away a dash has to face us, and not already be carrying the enemy off.
+		if toMe.Magnitude > 0.01 then
+			local direction = toMe.Unit
+			local look = record.root.CFrame.LookVector * FLAT
+			if look.Magnitude > 0.01 and look.Unit:Dot(direction) < SIDE_AIM then
+				return nil, 0, distance
+			end
+
+			if velocity:Dot(direction) < -SIDE_AWAY then
+				return nil, 0, distance
+			end
+		end
+
+		return "far", settings.farDelay / 1000, distance
+	end
+
+	return nil, 0, distance
+end
+
+---Answer the dashes being followed whose delay is up and that are in a zone: the nearest first, one click at a time. A
+---dash the click gap turned down stays until its life is over and goes out the frame the gap clears.
+---@param now number
+---@param myPos Vector3
+function SideDash.answer(now, myPos)
+	for index = #SideDash.list, 1, -1 do
+		local item = SideDash.list[index]
+		local record, track = item.record, item.track
+		local over = false
+		local expired = false
+		if not record.alive or not record.root.Parent then
+			over = true
+		elseif record.sideAt and record.sideAt >= item.seenAt then
+			-- Another signal already answered this dash.
+			over = true
+		elseif now - item.seenAt > SIDE_LIFE then
+			over, expired = true, true
+		elseif track and not track.IsPlaying then
+			over, expired = true, true
+		elseif item.marker and not item.marker.Parent then
+			over, expired = true, true
+		end
+
+		if over then
+			-- A dash that was never answered is not looked at again: its track or marker is marked as seen.
+			if expired then
+				if track then
+					sideFinished(record, track)
+				elseif item.marker then
+					record.sideDone = record.sideDone or setmetatable({}, { __mode = "k" })
+					record.sideDone[item.marker] = true
+				end
+			end
+
+			table.remove(SideDash.list, index)
+		end
+	end
+
+	if #SideDash.list == 0 or now < M1.nextAt or (isrbxactive and not isrbxactive()) then
+		return
+	end
+
+	local best, bestDistance, bestZone
+	for _, item in ipairs(SideDash.list) do
+		if answerable(item.record) and canM1(item.record) then
+			local zone, delay, distance = sideZone(item.record, myPos)
+			if zone and now >= item.seenAt + delay and (not best or distance < bestDistance) then
+				best, bestDistance, bestZone = item, distance, zone
+			end
+		end
+	end
+
+	if not best then
+		return
+	end
+
+	local record = best.record
+	shoveTurn(record, SIDE_FACE_LEAD, "sideFace")
+	if not sendM1(SIDE_HOLD) then
+		return
+	end
+
+	record.sideAt = now
+	record.sideDone = record.sideDone or setmetatable({}, { __mode = "k" })
+	if best.track then
+		sideFinished(record, best.track)
+	end
+
+	if best.marker then
+		record.sideDone[best.marker] = true
+	end
+
+	table.remove(SideDash.list, table.find(SideDash.list, best))
+	SideDash.count += 1
+	SideDash.lag = string.format(
+		"%d answered, %s, sent %d ms after seen (%d ms in)",
+		SideDash.count,
+		bestZone,
+		math.floor((os.clock() - best.detectedAt) * 1000 + 0.5),
+		math.floor(best.age * 1000 + 0.5)
+	)
+
+	if NicheComp.sideStat then
+		NicheComp.sideStat.Text = SideDash.lag
+	end
+end
+
+---Answer on this very frame, for a dash whose event has just fired.
+local function sideNow()
+	local myPos = getSelf()
+	if myPos and #SideDash.list > 0 then
+		SideDash.answer(os.clock(), myPos)
+	end
+end
+
+---An enemy played an animation. A side dash is queued, once, whether or not it is in a zone yet.
+---@param record table
+---@param track AnimationTrack
+function SideDash.onTrack(record, track)
+	if not active("sideM1") or not record.ready or not record.alive then
+		return
+	end
+
+	local id = tonumber(string.match(track.Animation and track.Animation.AnimationId or "", "%d+"))
+	if not id or not SIDE_IDS[id] then
+		return
+	end
+
+	record.sideDone = record.sideDone or setmetatable({}, { __mode = "k" })
+	if record.sideDone[track] or not track.IsPlaying then
+		return
+	end
+
+	for _, item in ipairs(SideDash.list) do
+		if item.record == record then
+			return
+		end
+	end
+
+	local now = os.clock()
+
+	-- A dash is answered while it is young. One first seen older than that was missed, and is not answered late.
+	if track.TimePosition > SIDE_WINDOW or (record.sideAt and now - record.sideAt < SIDE_COOLDOWN) then
+		sideFinished(record, track)
+		return
+	end
+
+	table.insert(SideDash.list, { record = record, track = track, seenAt = now - track.TimePosition, detectedAt = now, age = track.TimePosition })
+	sideNow()
+end
+
+---The dash marker is in the enemy: it appeared just now, or it is found there by the scan.
+---@param record table
+---@param marker Instance
+function SideDash.onMarker(record, marker)
+	if not active("sideM1") or not record.ready or not record.alive then
+		return
+	end
+
+	record.sideDone = record.sideDone or setmetatable({}, { __mode = "k" })
+	if record.sideDone[marker] then
+		return
+	end
+
+	local now = os.clock()
+	if record.sideAt and now - record.sideAt < SIDE_COOLDOWN then
+		record.sideDone[marker] = true
+		return
+	end
+
+	for _, item in ipairs(SideDash.list) do
+		if item.record == record then
+			return
+		end
+	end
+
+	table.insert(SideDash.list, { record = record, marker = marker, seenAt = now, detectedAt = now, age = 0 })
+	sideNow()
+end
+
+---Look for dashes nothing announced, and send the answers whose delay is up.
+---@param now number
+---@param myPos Vector3?
+function SideDash.step(now, myPos)
+	if not active("sideM1") then
+		if #SideDash.list > 0 then
+			table.clear(SideDash.list)
+		end
+
+		return
+	end
+
+	if not myPos then
+		return
+	end
+
+	-- Persistent detection: nothing depends on an event arriving. Every frame before the physics step, each enemy near
+	-- enough has its playing animations listed and its character searched for the dash marker.
+	if NicheComp.fresh then
+		Enemies.sync(now)
+		local reach = math.max(settings.sideClose and settings.closeRange or 0, settings.sideFar and settings.farRange or 0)
+		if reach > 0 then
+			for _, record in pairs(Enemies.byModel) do
+				if record.ready and record.alive and record.root.Parent and isNear(record, myPos, reach + SLACK) then
+					for _, track in ipairs(playingTracks(record)) do
+						SideDash.onTrack(record, track)
+					end
+
+					local marker = record.model:FindFirstChild("SideDash")
+					if marker then
+						SideDash.onMarker(record, marker)
+					end
+				end
+			end
+		end
+	end
+
+	SideDash.answer(now, myPos)
+end
+
+---Forget every dash that was about to be answered.
+function SideDash.reset()
+	table.clear(SideDash.list)
 end
 
 -- Consecutive Block. A string of punches is blocked from the first frame it is aimed at us in reach, and the block is
@@ -1899,6 +2203,7 @@ function NicheComp.detach()
 		Enemies.remove(model)
 	end
 
+	SideDash.reset()
 	Shove.reset()
 	Consec.reset()
 	AutoBlock.reset()
@@ -1952,7 +2257,7 @@ local function build()
 	label(sidebar, "Comp", 62, 31, 64, 22, 15, COLORS.accent, Enum.FontWeight.SemiBold)
 
 	local pages = {}
-	pages.Combat = addTab(sidebar, window, "Combat", 72, 582)
+	pages.Combat = addTab(sidebar, window, "Combat", 72, 932)
 	pages.Macro = addTab(sidebar, window, "Macro", 103)
 	pages.Settings = addTab(sidebar, window, "Settings", 134)
 
@@ -1989,6 +2294,20 @@ local function build()
 	slider(consec, 92, "Unblock Lead", "consecLead", 0, 200, 5, " ms")
 	NicheComp.consecStat = label(consec, "0 blocked", 13, 128, 242, 17, 10, COLORS.dim)
 
+	local side = card(pages.Combat, "Side Dash M1", 10, 574, 268, 340)
+	FEATURES[4].state = label(side, "Off", 150, 8, 105, 18, 11, COLORS.dim, Enum.FontWeight.Medium)
+	FEATURES[4].state.TextXAlignment = Enum.TextXAlignment.Right
+	checkbox(side, 37, "Side Dash M1", "sideM1")
+	keybind(side, 62, "Key", "keySide")
+	checkbox(side, 88, "Face enemy", "sideFace")
+	checkbox(side, 114, "Close mode", "sideClose")
+	slider(side, 140, "Close Range", "closeRange", 3, 30, 1, " studs")
+	slider(side, 176, "Close Delay", "closeDelay", 0, 300, 5, " ms")
+	checkbox(side, 212, "Far mode", "sideFar")
+	slider(side, 238, "Far Range", "farRange", 10, 80, 1, " studs")
+	slider(side, 274, "Far Delay", "farDelay", 0, 300, 5, " ms")
+	NicheComp.sideStat = label(side, SideDash.lag, 13, 312, 242, 17, 10, COLORS.dim)
+
 	-- Macro: one card per combo.
 	for index, combo in ipairs(Macro.combos) do
 		local box = card(pages.Macro, combo.name, 10, 18 + (index - 1) * 92, 268, 82)
@@ -2000,7 +2319,7 @@ local function build()
 	end
 
 	-- Settings: how the key acts, and the menu.
-	local mode = card(pages.Settings, "Key Modes", 10, 18, 268, 148)
+	local mode = card(pages.Settings, "Key Modes", 10, 18, 268, 173)
 	for index, feature in ipairs(FEATURES) do
 		local y = 37 + (index - 1) * 25
 		label(mode, feature.name, 13, y, 160, 19, 11)
@@ -2015,11 +2334,11 @@ local function build()
 		outline(modeButton)
 	end
 
-	local note = label(mode, "Toggle: the key switches the feature on or off. Hold: it runs only while the key is down.", 13, 112, 242, 34, 9, COLORS.dim)
+	local note = label(mode, "Toggle: the key switches the feature on or off. Hold: it runs only while the key is down.", 13, 137, 242, 34, 9, COLORS.dim)
 	note.TextWrapped = true
 	note.TextYAlignment = Enum.TextYAlignment.Top
 
-	local menu = card(pages.Settings, "Menu", 10, 174, 268, 96)
+	local menu = card(pages.Settings, "Menu", 10, 199, 268, 96)
 	keybind(menu, 37, "Menu Key", "keyMenu")
 	button(menu, "Unload Niche Comp", 13, 64, 242, 22, COLORS.accent, function()
 		NicheComp.detach()
@@ -2133,6 +2452,7 @@ local function build()
 
 	-- A new character starts with nothing held.
 	connect(localPlayer.CharacterRemoving, function()
+		SideDash.reset()
 		Shove.reset()
 		Consec.reset()
 		AutoBlock.reset()
@@ -2149,6 +2469,7 @@ local function build()
 		end
 
 		local myPos = getSelf()
+		NicheComp.guard("sidedash", SideDash.step, now, myPos)
 		NicheComp.guard("autoblock", AutoBlock.step, now, myPos)
 		NicheComp.guard("consec", Consec.step, now, myPos)
 		NicheComp.guard("shove", Shove.step, now, myPos)
