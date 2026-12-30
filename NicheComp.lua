@@ -1,4 +1,4 @@
--- Niche Comp: Auto Block for M1 swings and M1 uppercuts.
+-- Niche Comp: Shove M1, Consecutive Block and Auto Block (M1 swings and M1 uppercuts), plus the backdash-cancel macros.
 
 if not shared then
 	return warn("No shared, no script.")
@@ -8,7 +8,7 @@ if shared.NicheComp then
 	pcall(shared.NicheComp.detach)
 end
 
-local NicheComp = { connections = {}, pages = {}, tabs = {}, painters = {}, dead = false, held = false }
+local NicheComp = { connections = {}, pages = {}, tabs = {}, painters = {}, dead = false, held = {} }
 
 -- Constants.
 local WINDOW = Vector2.new(520, 330)
@@ -78,6 +78,26 @@ local M1_IDS = {
 	[100059874351664] = true,
 	[104895379416342] = true,
 }
+-- Shove M1: the shove animation, how much the enemy must face us (the cosine of the angle) and how near it may be to
+-- not need to, how long before the same enemy is answered again, how long a shove stays worth answering (a late M1 is
+-- only a wasted swing), how far ahead an enemy is judged, and how long the click is held. M1: the gap between two M1s,
+-- how long a click is held, and how long block waits to come back after an M1. Consecutive Block: the string's
+-- animation, how far away it is blocked, and how long a string lasts when its track does not say.
+local SHOVE_ID = 10471336737
+local SHOVE_AIM = -0.5
+local SHOVE_FACE_HOLD = 0.3
+local SHOVE_REPEAT = 0.14
+local SHOVE_RANGE = 8
+local SHOVE_CLOSE = 4
+local SHOVE_COOLDOWN = 0.5
+local SHOVE_LIFE = 0.5
+local SHOVE_LOOKAHEAD = 0.1
+local SHOVE_HOLD = 0.04
+local M1_GAP = 0.12
+local M1_RESUME = 0.26
+local CONSEC_ID = 10466974800
+local CONSEC_RANGE = 8.382
+local CONSEC_FALLBACK = 1
 local OTHER_IDS = { [10471336737] = true, [10466974800] = true }
 local SYNC = 1
 local SLACK = 10
@@ -111,6 +131,15 @@ local statsService = game:GetService("Stats")
 
 -- State.
 local settings = {
+	shoveM1 = false,
+	keyShove = "None",
+	holdShove = false,
+	shoveDelay = 0,
+	shoveFace = true,
+	consecBlock = false,
+	keyConsec = "None",
+	holdConsec = false,
+	consecLead = 50,
 	autoBlock = false,
 	keyBlock = "None",
 	holdMode = false,
@@ -123,10 +152,27 @@ local settings = {
 local localPlayer = playersService.LocalPlayer
 local capture = nil
 
----Whether Auto Block is running right now: switched on, and in Hold mode only while its key is down.
+-- The features of the Combat tab: the setting that switches each on, its key, and the setting that makes the key a hold.
+-- In Hold mode the checkbox is the master switch and the feature runs only while its key is down.
+local FEATURES = {
+	{ flag = "shoveM1", name = "Shove M1", short = "Shove", key = "keyShove", hold = "holdShove" },
+	{ flag = "consecBlock", name = "Consecutive Block", short = "Consec", key = "keyConsec", hold = "holdConsec" },
+	{ flag = "autoBlock", name = "Auto Block", short = "Block", key = "keyBlock", hold = "holdMode" },
+}
+local HOLD_OF = {}
+for _, feature in ipairs(FEATURES) do
+	HOLD_OF[feature.flag] = feature.hold
+end
+
+---Whether a feature is running right now: switched on, and in Hold mode only while its key is down.
+---@param flag string
 ---@return boolean
-local function active()
-	return settings.autoBlock and (not settings.holdMode or NicheComp.held)
+local function active(flag)
+	if not settings[flag] then
+		return false
+	end
+
+	return not settings[HOLD_OF[flag]] or NicheComp.held[flag] == true
 end
 
 ---@param signal RBXScriptSignal
@@ -148,9 +194,9 @@ for key, value in pairs(settings) do
 	DEFAULTS[key] = value
 end
 
-local RANGES = { blockRange = { 5, 30 }, blockTail = { 0, 150 } }
-local STEPS = { blockRange = 1, blockTail = 5 }
-local KEY_SETTINGS = { "keyBlock", "keyMenu", "keyCombo2", "keyCombo3" }
+local RANGES = { shoveDelay = { 0, 150 }, consecLead = { 0, 200 }, blockRange = { 5, 30 }, blockTail = { 0, 150 } }
+local STEPS = { shoveDelay = 5, consecLead = 5, blockRange = 1, blockTail = 5 }
+local KEY_SETTINGS = { "keyShove", "keyConsec", "keyBlock", "keyMenu", "keyCombo2", "keyCombo3" }
 
 local keyCodes = nil
 
@@ -316,11 +362,20 @@ local function refreshStatus()
 		return
 	end
 
-	NicheComp.statusSub.Text = active() and "Auto Block on" or "Auto Block off"
-	if NicheComp.stateLabel then
-		NicheComp.stateLabel.Text = active() and "Active" or "Off"
-		NicheComp.stateLabel.TextColor3 = active() and COLORS.on or COLORS.dim
+	local names = {}
+	for _, feature in ipairs(FEATURES) do
+		local on = active(feature.flag)
+		if on then
+			table.insert(names, feature.short)
+		end
+
+		if feature.state then
+			feature.state.Text = on and "Active" or "Off"
+			feature.state.TextColor3 = on and COLORS.on or COLORS.dim
+		end
 	end
+
+	NicheComp.statusSub.Text = #names > 0 and table.concat(names, ", ") or "no features on"
 end
 
 -- The menu's building blocks.
@@ -642,6 +697,9 @@ end
 local IGNORE_LOCAL = setOf({ "Counter", "HunterCounter", "DoingEmote", "CancelEmote", "CancelEmote2", "BeingLaunched", "Ragdoll", "Freeze", "BarrageBind" })
 local IGNORE_ENEMY = setOf({ "DoingEmote", "CancelEmote", "CancelEmote2", "BeingLaunched", "Freeze" })
 
+-- No M1 goes out at an enemy that has one of these.
+local IGNORE_M1 = setOf({ "Counter", "AbsoluteImmortal", "AtomicCounter", "HunterCounter", "UpFrames", "Ragdoll", "ForceField", "CanBringUp" })
+
 local DOWN_STATES = {
 	[Enum.HumanoidStateType.Ragdoll] = true,
 	[Enum.HumanoidStateType.FallingDown] = true,
@@ -690,8 +748,10 @@ end
 
 -- Block: every swing owns its own hold, and block is down while any hold is. Block that the player holds with the key is
 -- never pressed again or let go of from here.
-local Block = { holding = false, holds = {} }
+local Block = { holding = false, holds = {}, pausedUntil = 0 }
 local AutoBlock = { list = {}, count = 0 }
+local Shove = { list = {}, again = {}, count = 0, lag = "none yet" }
+local Consec = { list = {}, count = 0 }
 
 ---Press or let go of block to match the holds.
 ---@param now number
@@ -706,7 +766,7 @@ function Block.update(now)
 	end
 
 	if wanted then
-		if not Block.holding and not userInputService:IsKeyDown(BLOCK_KEY) and not selfDown() then
+		if not Block.holding and now >= Block.pausedUntil and not userInputService:IsKeyDown(BLOCK_KEY) and not selfDown() then
 			Block.holding = send(PRESS)
 		end
 
@@ -751,6 +811,45 @@ function Block.reset(release)
 	end
 end
 
+-- M1.
+local M1 = { nextAt = 0 }
+
+---Send an M1. The game ignores one while block is up, so block is let go of first whenever the player may be holding
+---it (the key is down, or this is a touch screen), and picked up again after the swing if the key is still down.
+---@param hold number
+---@return boolean sent False when the gap after the last M1 has not passed, or we cannot act.
+local function sendM1(hold)
+	local now = os.clock()
+	if NicheComp.dead or now < M1.nextAt or not getCommunicate() or selfDown() then
+		return false
+	end
+
+	M1.nextAt = now + math.max(M1_GAP, hold + 0.02)
+	local blocking = userInputService:IsKeyDown(BLOCK_KEY)
+	if blocking or userInputService.TouchEnabled or Block.holding then
+		-- Our own block is dropped for the swing and comes back on its own while a hold is still on.
+		Block.holding = false
+		Block.pausedUntil = now + hold + 0.06
+		send(RELEASE)
+	end
+
+	send({ Goal = "LeftClick", Mobile = true })
+	task.delay(hold, function()
+		-- A click that was started is always finished, even if the script is gone by then.
+		send({ Goal = "LeftClickRelease", Mobile = true })
+	end)
+
+	if blocking then
+		task.delay(M1_RESUME, function()
+			if not NicheComp.dead and userInputService:IsKeyDown(BLOCK_KEY) and not userInputService:GetFocusedTextBox() then
+				send(PRESS)
+			end
+		end)
+	end
+
+	return true
+end
+
 -- Enemies: every fighter in the Live folder is listened to. A model that goes away, or whose character is replaced, has
 -- all of its connections let go of, and the folder is matched against the records once a second, so no fighter is missed
 -- and no record outlives its model.
@@ -767,7 +866,7 @@ function Enemies.add(model)
 		return
 	end
 
-	local record = { model = model, alive = true, ready = false, connections = {}, listened = {}, blockDone = setmetatable({}, { __mode = "k" }) }
+	local record = { model = model, alive = true, ready = false, connections = {}, listened = {}, blockDone = setmetatable({}, { __mode = "k" }), shoveDone = setmetatable({}, { __mode = "k" }), consecDone = setmetatable({}, { __mode = "k" }) }
 	Enemies.byModel[model] = record
 
 	task.spawn(function()
@@ -794,7 +893,9 @@ function Enemies.add(model)
 
 			record.listened[source] = true
 			table.insert(record.connections, source.AnimationPlayed:Connect(function(track)
-				NicheComp.guard("animation", AutoBlock.onTrack, record, track)
+				NicheComp.guard("animation", Shove.onTrack, record, track)
+				NicheComp.guard("consec", Consec.onTrack, record, track)
+				NicheComp.guard("autoblock", AutoBlock.onTrack, record, track)
 			end))
 		end
 
@@ -806,7 +907,9 @@ function Enemies.add(model)
 			end
 		end))
 		table.insert(record.connections, model.DescendantAdded:Connect(function(instance)
-			if instance.Name == "M1ing" and instance.Parent == model then
+			if instance.Name == "Shove" then
+				NicheComp.guard("shovemarker", Shove.onMarker, record, instance)
+			elseif instance.Name == "M1ing" and instance.Parent == model then
 				NicheComp.guard("marker", AutoBlock.onMarker, record, instance)
 			end
 		end))
@@ -829,6 +932,12 @@ function Enemies.remove(model)
 	record.alive = false
 	for _, connection in ipairs(record.connections) do
 		connection:Disconnect()
+	end
+
+	for index = #Shove.list, 1, -1 do
+		if Shove.list[index].record == record then
+			table.remove(Shove.list, index)
+		end
 	end
 
 	Enemies.byModel[model] = nil
@@ -885,6 +994,18 @@ local function playingTracks(record)
 	return record.tracks
 end
 
+---Whether an M1 can land on this enemy.
+---@param record table
+---@return boolean
+local function canM1(record)
+	local character = localPlayer.Character
+	if character and character:FindFirstChild("CanBringUp") then
+		return false
+	end
+
+	return not hasChild(record.model, IGNORE_M1)
+end
+
 ---Whether an enemy is within this many studs across the ground, without making any vectors.
 ---@param record table
 ---@param myPos Vector3
@@ -896,6 +1017,459 @@ local function isNear(record, myPos, reach)
 	return dx * dx + dz * dz <= reach * reach
 end
 
+-- Shove M1. An enemy's shove is answered with an M1 that cuts it off. Detection does not rest on an event: each frame
+-- (before the physics step and after it) the animations and the marker of every enemy in reach are read as they are, and
+-- the events (the animation played, the marker added) answer on the very frame they fire when the delay is 0. The enemy
+-- is judged where it will be a moment from now, has to face us unless it is right on top of us, and the click goes out
+-- through our own block after we have turned to it. A shove that is over is never answered late.
+
+---How far an enemy is across the ground, or a moment from now when that is nearer, and the way to us.
+---@param record table
+---@param myPos Vector3
+---@return number, Vector3
+local function shoveDistance(record, myPos)
+	local toMe = (myPos - record.root.Position) * FLAT
+	local velocity = record.root.AssemblyLinearVelocity * FLAT
+	local ahead = (myPos - (record.root.Position + velocity * SHOVE_LOOKAHEAD)) * FLAT
+	return math.min(toMe.Magnitude, ahead.Magnitude), toMe
+end
+
+---Whether a shove can be answered now: close enough, aimed our way (not asked of an enemy on top of us), and neither of
+---us in a state that makes it pointless.
+---@param record table
+---@param myPos Vector3
+---@return boolean
+local function shoveReady(record, myPos)
+	local distance, toMe = shoveDistance(record, myPos)
+	if distance > SHOVE_RANGE then
+		return false
+	end
+
+	if distance > SHOVE_CLOSE and toMe.Magnitude > 0.01 then
+		local look = record.root.CFrame.LookVector * FLAT
+		if look.Magnitude > 0.01 and look.Unit:Dot(toMe.Unit) < SHOVE_AIM then
+			return false
+		end
+	end
+
+	return answerable(record)
+end
+
+---A shove is answered once. The track of an animation the game plays again is the same object, so it is forgotten a
+---moment after it stops, and the next shove is seen as a new one.
+---@param record table
+---@param track AnimationTrack
+local function shoveFinished(record, track)
+	record.shoveDone[track] = true
+	pcall(function()
+		local connection
+		connection = track.Stopped:Connect(function()
+			connection:Disconnect()
+			task.delay(0.3, function()
+				record.shoveDone[track] = nil
+			end)
+		end)
+	end)
+end
+
+---Point us at the face lock's enemy. Shift lock (and AutoRotate) turn the character toward the camera every frame, so
+---the turn is written again on every step for a short while, the last one after the camera has had its say.
+local function faceApply()
+	local lock = Shove.face
+	if not lock then
+		return
+	end
+
+	local character = localPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if os.clock() > lock.untilAt or not root or not humanoid or not lock.root.Parent then
+		if humanoid then
+			humanoid.AutoRotate = lock.autoRotate
+		end
+
+		Shove.face = nil
+		pcall(runService.UnbindFromRenderStep, runService, "NicheCompFace")
+		return
+	end
+
+	humanoid.AutoRotate = false
+	local target = lock.root.Position
+	if lock.lead and lock.lead > 0 then
+		-- Aim a little ahead of a dasher, never more than a few studs.
+		local ahead = lock.root.AssemblyLinearVelocity * FLAT * lock.lead
+		if ahead.Magnitude > 3 then
+			ahead = ahead.Unit * 3
+		end
+
+		target = target + ahead
+	end
+
+	local offset = (target - root.Position) * FLAT
+	if offset.Magnitude > 0.1 then
+		root.CFrame = CFrame.new(root.Position, root.Position + offset.Unit)
+	end
+end
+
+---Turn to the shover for the swing and keep facing it for a moment.
+---@param record table
+local function shoveTurn(record, lead)
+	if not settings.shoveFace then
+		return
+	end
+
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		return
+	end
+
+	local now = os.clock()
+	if Shove.face then
+		Shove.face.root = record.root
+		Shove.face.lead = lead
+		Shove.face.untilAt = now + SHOVE_FACE_HOLD
+	else
+		Shove.face = { root = record.root, lead = lead, untilAt = now + SHOVE_FACE_HOLD, autoRotate = humanoid.AutoRotate }
+		pcall(runService.BindToRenderStep, runService, "NicheCompFace", Enum.RenderPriority.Last.Value, faceApply)
+	end
+
+	faceApply()
+end
+
+---Answer the shoves being followed whose delay is up and whose enemy is in reach: the nearest first, one click at a
+---time.
+---@param now number
+---@param myPos Vector3
+function Shove.answer(now, myPos)
+	for index = #Shove.list, 1, -1 do
+		local item = Shove.list[index]
+		local record, track = item.record, item.track
+		local gone = not record.alive or not record.root.Parent
+		if track and not track.IsPlaying then
+			gone = true
+		elseif not track and not (item.marker and item.marker.Parent) then
+			gone = true
+		elseif now - item.seenAt > SHOVE_LIFE then
+			gone = true
+		elseif record.shoveAt and record.shoveAt >= item.seenAt then
+			-- Another signal already answered this shove.
+			gone = true
+		end
+
+		if gone then
+			table.remove(Shove.list, index)
+		end
+	end
+
+	if #Shove.list == 0 or now < M1.nextAt or (isrbxactive and not isrbxactive()) then
+		return
+	end
+
+	local best, bestDistance
+	for _, item in ipairs(Shove.list) do
+		if now >= item.dueAt and shoveReady(item.record, myPos) and canM1(item.record) then
+			local distance = shoveDistance(item.record, myPos)
+			if not best or distance < bestDistance then
+				best, bestDistance = item, distance
+			end
+		end
+	end
+
+	if not best then
+		return
+	end
+
+	-- The delay counts from the moment the shove is seen, so a shove that only comes into range later is answered as
+	-- soon as it does, with nothing added on top.
+	local record = best.record
+	shoveTurn(record)
+	if not sendM1(SHOVE_HOLD) then
+		return
+	end
+
+	record.shoveAt = now
+	table.insert(Shove.again, { record = record, track = best.track, marker = best.marker, at = now + SHOVE_REPEAT, until_ = best.seenAt + SHOVE_LIFE + 0.3 })
+	if best.track then
+		shoveFinished(record, best.track)
+	end
+
+	if best.marker then
+		record.shoveDone[best.marker] = true
+	end
+
+	table.remove(Shove.list, table.find(Shove.list, best))
+	Shove.count += 1
+	Shove.lag = string.format("%d answered, last sent %d ms after seen", Shove.count, math.floor((os.clock() - best.seenAt) * 1000 + 0.5))
+	if NicheComp.shoveStat then
+		NicheComp.shoveStat.Text = Shove.lag
+	end
+end
+
+---A shove that is still going a moment after the M1 went out was not stopped (the click was dropped, or the enemy
+---was not yet hittable): swing once more.
+---@param now number
+---@param myPos Vector3
+function Shove.repeatPass(now, myPos)
+	for index = #Shove.again, 1, -1 do
+		local item = Shove.again[index]
+		local record = item.record
+		local active = (item.track and item.track.IsPlaying) or (item.marker and item.marker.Parent)
+		if not active or not record.alive or not record.root.Parent or now > item.until_ then
+			table.remove(Shove.again, index)
+		elseif now >= item.at and now >= M1.nextAt and shoveReady(record, myPos) and canM1(record) then
+			shoveTurn(record)
+			if sendM1(SHOVE_HOLD) then
+				table.remove(Shove.again, index)
+			end
+		end
+	end
+end
+
+---Answer on this very frame, for a shove whose event has just fired.
+local function shoveNow()
+	local myPos = getSelf()
+	if myPos and #Shove.list > 0 then
+		Shove.answer(os.clock(), myPos)
+	end
+end
+
+---An enemy played an animation. A shove is queued, once, whether or not it is in range yet.
+---@param record table
+---@param track AnimationTrack
+function Shove.onTrack(record, track)
+	if not active("shoveM1") or not record.ready or not record.alive then
+		return
+	end
+
+	local id = tonumber(string.match(track.Animation and track.Animation.AnimationId or "", "%d+"))
+	if id ~= SHOVE_ID or record.shoveDone[track] or not track.IsPlaying then
+		return
+	end
+
+	for _, item in ipairs(Shove.list) do
+		if item.track == track then
+			return
+		end
+	end
+
+	local now = os.clock()
+	if record.shoveAt and now - record.shoveAt < SHOVE_COOLDOWN then
+		shoveFinished(record, track)
+		return
+	end
+
+	table.insert(Shove.list, { record = record, track = track, seenAt = now - track.TimePosition, dueAt = now - track.TimePosition + settings.shoveDelay / 1000 })
+	shoveNow()
+end
+
+---A shove marker is in the enemy: it appeared just now, or it is found there by the scan. It is followed for as long as
+---it is there. If the animation already queued this shove, or this marker was answered, nothing happens.
+---@param record table
+---@param marker Instance
+function Shove.onMarker(record, marker)
+	if not active("shoveM1") or not record.ready or not record.alive or record.shoveDone[marker] then
+		return
+	end
+
+	local now = os.clock()
+	if record.shoveAt and now - record.shoveAt < SHOVE_COOLDOWN then
+		record.shoveDone[marker] = true
+		return
+	end
+
+	for _, item in ipairs(Shove.list) do
+		if item.record == record then
+			return
+		end
+	end
+
+	table.insert(Shove.list, { record = record, marker = marker, seenAt = now, dueAt = now + settings.shoveDelay / 1000 })
+	shoveNow()
+end
+
+---Look for shoves nothing announced, and send the answers whose delay is up.
+---@param now number
+---@param myPos Vector3?
+function Shove.step(now, myPos)
+	faceApply()
+	if not active("shoveM1") then
+		if #Shove.list > 0 then
+			table.clear(Shove.list)
+		end
+
+		return
+	end
+
+	if not myPos then
+		return
+	end
+
+	-- Persistent detection: nothing depends on an event arriving. Every frame, each enemy near enough has its playing
+	-- animations listed and its character searched for the shove marker, so a shove is found whether its event fired
+	-- or not, and whichever of the two shows first.
+	if NicheComp.fresh then
+		Enemies.sync(now)
+		for _, record in pairs(Enemies.byModel) do
+			if record.ready and record.alive and record.root.Parent and isNear(record, myPos, SHOVE_RANGE + SLACK) then
+				for _, track in ipairs(playingTracks(record)) do
+					Shove.onTrack(record, track)
+				end
+
+				local marker = record.model:FindFirstChild("Shove", true)
+				if marker then
+					Shove.onMarker(record, marker)
+				end
+			end
+		end
+	end
+
+	Shove.answer(now, myPos)
+	Shove.repeatPass(now, myPos)
+end
+
+---Forget everything a shove was about to do.
+function Shove.reset()
+	table.clear(Shove.list)
+	table.clear(Shove.again)
+	if Shove.face then
+		Shove.face.untilAt = 0
+		faceApply()
+	end
+end
+
+-- Consecutive Block. A string of punches is blocked from the first frame it is aimed at us in reach, and the block is
+-- let go of a moment before the string ends, so the player can M1 back in its endlag. Detection reads the enemy's playing
+-- animations every frame, as the shove does, and answers on the frame the animation event fires.
+
+---Let go of block if we are the ones holding it.
+local function consecRelease(item)
+	Block.cut(item, os.clock())
+end
+
+---Forget a finished string's track a moment after it stops, since the game plays the same track object again.
+---@param record table
+---@param track AnimationTrack
+local function consecFinished(record, track)
+	record.consecDone[track] = true
+	pcall(function()
+		local connection
+		connection = track.Stopped:Connect(function()
+			connection:Disconnect()
+			task.delay(0.3, function()
+				record.consecDone[track] = nil
+			end)
+		end)
+	end)
+end
+
+---The string has ended (or is about to): let go of block so the player can M1 back.
+---@param item table
+local function consecFinish(item)
+	if item.holding then
+		consecRelease(item)
+	end
+end
+
+---Follow a string from the moment it starts.
+---@param record table
+---@param track AnimationTrack
+function Consec.onTrack(record, track)
+	if not active("consecBlock") or not record.ready or not record.alive or record.consecDone[track] or not track.IsPlaying then
+		return
+	end
+
+	local id = tonumber(string.match(track.Animation and track.Animation.AnimationId or "", "%d+"))
+	if id ~= CONSEC_ID then
+		return
+	end
+
+	for _, item in ipairs(Consec.list) do
+		if item.track == track then
+			return
+		end
+	end
+
+	consecFinished(record, track)
+	local now = os.clock()
+	local speed = track.Speed > 0 and track.Speed or 1
+	local length = track.Length > 0 and track.Length or CONSEC_FALLBACK
+	local began = now - track.TimePosition / speed
+	table.insert(Consec.list, { record = record, track = track, holding = false, endsAt = began + length / speed })
+	local myPos = getSelf()
+	if myPos then
+		Consec.step(now, myPos)
+	end
+end
+
+---Block the strings that are aimed at us in reach, and finish the ones that are over.
+---@param now number
+---@param myPos Vector3?
+function Consec.step(now, myPos)
+	if not active("consecBlock") then
+		if #Consec.list > 0 then
+			Consec.reset()
+		end
+
+		return
+	end
+
+	if not myPos then
+		return
+	end
+
+	if NicheComp.fresh then
+		Enemies.sync(now)
+		for _, record in pairs(Enemies.byModel) do
+			if record.ready and record.alive and record.root.Parent and isNear(record, myPos, CONSEC_RANGE + SLACK) then
+				for _, track in ipairs(playingTracks(record)) do
+					Consec.onTrack(record, track)
+				end
+			end
+		end
+	end
+
+	for index = #Consec.list, 1, -1 do
+		local item = Consec.list[index]
+		local record, track = item.record, item.track
+		local over = not track.IsPlaying or now >= item.endsAt - settings.consecLead / 1000
+		local dead = not record.alive or not record.root.Parent or selfDown()
+		if dead then
+			if item.holding then
+				consecRelease(item)
+			end
+
+			table.remove(Consec.list, index)
+		elseif over then
+			consecFinish(item)
+			table.remove(Consec.list, index)
+		elseif not item.holding then
+			-- Blocks once the string is aimed at us in reach, and keeps it up until it ends.
+			local distance, toMe = shoveDistance(record, myPos)
+			local aimed = distance <= SHOVE_CLOSE or toMe.Magnitude < 0.01 or (record.root.CFrame.LookVector * FLAT).Unit:Dot(toMe.Unit) >= SHOVE_AIM
+			if distance <= CONSEC_RANGE and aimed and answerable(record) and not (isrbxactive and not isrbxactive()) then
+				item.holding = true
+				Consec.count += 1
+				Block.hold(item, math.huge, now)
+
+				if NicheComp.consecStat then
+					NicheComp.consecStat.Text = string.format("%d blocked", Consec.count)
+				end
+			end
+		end
+	end
+end
+
+---Let go of everything.
+function Consec.reset()
+	for _, item in ipairs(Consec.list) do
+		if item.holding then
+			consecRelease(item)
+		end
+	end
+
+	table.clear(Consec.list)
+end
 -- Auto Block. Only M1 swings and M1 uppercuts are answered (the uppercut move, shoves, strings and everything else are
 -- left alone). A swing is blocked on the frame its animation starts, or the frame the enemy's M1 marker appears,
 -- whichever the game shows first. Block only stops blows from the front, so an enemy is a threat only while it is in
@@ -1095,7 +1669,7 @@ end
 ---@param record table
 ---@param track AnimationTrack
 function AutoBlock.onTrack(record, track)
-	if not active() or not record.ready or not record.alive or record.blockDone[track] or not track.IsPlaying then
+	if not active("autoBlock") or not record.ready or not record.alive or record.blockDone[track] or not track.IsPlaying then
 		return
 	end
 
@@ -1135,7 +1709,7 @@ end
 ---@param marker Instance
 function AutoBlock.onMarker(record, marker)
 	record.m1ing = marker
-	if not active() or not record.ready or not record.alive then
+	if not active("autoBlock") or not record.ready or not record.alive then
 		return
 	end
 
@@ -1161,7 +1735,7 @@ end
 ---@param now number
 ---@param myPos Vector3?
 function AutoBlock.step(now, myPos)
-	if not active() then
+	if not active("autoBlock") then
 		if #AutoBlock.list > 0 then
 			AutoBlock.reset()
 		end
@@ -1295,7 +1869,7 @@ end
 ---@param name string
 ---@param y number
 ---@return Frame
-local function addTab(sidebar, window, name, y)
+local function addTab(sidebar, window, name, y, canvasHeight)
 	local tab = {}
 	tab.button = button(sidebar, "", 9, y, 112, 25, COLORS.active, function()
 		NicheComp.select(name)
@@ -1303,7 +1877,14 @@ local function addTab(sidebar, window, name, y)
 	tab.bar = frame(tab.button, 0, 4, 2, 17, COLORS.accent, 1)
 	tab.text = label(tab.button, name, 16, 0, 90, 25, 11, COLORS.dim, Enum.FontWeight.Medium)
 
-	local page = create("Frame", { Position = UDim2.fromOffset(132, 0), Size = UDim2.fromOffset(WINDOW.X - 132, WINDOW.Y), BackgroundTransparency = 1 }, window)
+	local page = create(canvasHeight and "ScrollingFrame" or "Frame", { Position = UDim2.fromOffset(132, 0), Size = UDim2.fromOffset(WINDOW.X - 132, WINDOW.Y), BackgroundTransparency = 1 }, window)
+	if canvasHeight then
+		page.CanvasSize = UDim2.fromOffset(0, canvasHeight)
+		page.ScrollBarThickness = 4
+		page.BorderSizePixel = 0
+		page.ScrollingDirection = Enum.ScrollingDirection.Y
+	end
+
 	NicheComp.pages[name] = page
 	NicheComp.tabs[name] = tab
 	return page
@@ -1318,6 +1899,8 @@ function NicheComp.detach()
 		Enemies.remove(model)
 	end
 
+	Shove.reset()
+	Consec.reset()
 	AutoBlock.reset()
 	Block.reset(true)
 	Macro.release()
@@ -1369,7 +1952,7 @@ local function build()
 	label(sidebar, "Comp", 62, 31, 64, 22, 15, COLORS.accent, Enum.FontWeight.SemiBold)
 
 	local pages = {}
-	pages.Combat = addTab(sidebar, window, "Combat", 72)
+	pages.Combat = addTab(sidebar, window, "Combat", 72, 582)
 	pages.Macro = addTab(sidebar, window, "Macro", 103)
 	pages.Settings = addTab(sidebar, window, "Settings", 134)
 
@@ -1377,17 +1960,34 @@ local function build()
 	outline(status)
 	frame(status, 9, 12, 7, 7, COLORS.accent, 4)
 	label(status, "Niche Comp", 25, 3, 90, 13, 10, COLORS.text, Enum.FontWeight.Medium)
-	NicheComp.statusSub = label(status, "Auto Block off", 25, 16, 90, 11, 8, COLORS.dim)
+	NicheComp.statusSub = label(status, "no features on", 25, 16, 90, 11, 8, COLORS.dim)
 
-	-- Combat: Auto Block.
+	-- Combat: one card per feature, each with its switch and its key. Settings makes a key a toggle or a hold.
 	local block = card(pages.Combat, "Auto Block", 10, 18, 268, 196)
-	NicheComp.stateLabel = label(block, "Off", 150, 8, 105, 18, 11, COLORS.dim, Enum.FontWeight.Medium)
-	NicheComp.stateLabel.TextXAlignment = Enum.TextXAlignment.Right
+	FEATURES[3].state = label(block, "Off", 150, 8, 105, 18, 11, COLORS.dim, Enum.FontWeight.Medium)
+	FEATURES[3].state.TextXAlignment = Enum.TextXAlignment.Right
 	checkbox(block, 37, "Auto Block", "autoBlock")
 	keybind(block, 62, "Key", "keyBlock")
 	slider(block, 92, "Block Range", "blockRange", 5, 30, 1, " studs")
 	slider(block, 128, "Hold Tail", "blockTail", 0, 150, 5, " ms")
 	NicheComp.blockStat = label(block, "0 blocked", 13, 166, 242, 17, 10, COLORS.dim)
+
+	local shove = card(pages.Combat, "Shove M1", 10, 224, 268, 176)
+	FEATURES[1].state = label(shove, "Off", 150, 8, 105, 18, 11, COLORS.dim, Enum.FontWeight.Medium)
+	FEATURES[1].state.TextXAlignment = Enum.TextXAlignment.Right
+	checkbox(shove, 37, "Shove M1", "shoveM1")
+	keybind(shove, 62, "Key", "keyShove")
+	checkbox(shove, 88, "Face enemy", "shoveFace")
+	slider(shove, 114, "M1 Delay", "shoveDelay", 0, 150, 5, " ms")
+	NicheComp.shoveStat = label(shove, Shove.lag, 13, 150, 242, 17, 10, COLORS.dim)
+
+	local consec = card(pages.Combat, "Consecutive Block", 10, 410, 268, 154)
+	FEATURES[2].state = label(consec, "Off", 150, 8, 105, 18, 11, COLORS.dim, Enum.FontWeight.Medium)
+	FEATURES[2].state.TextXAlignment = Enum.TextXAlignment.Right
+	checkbox(consec, 37, "Consecutive Block", "consecBlock")
+	keybind(consec, 62, "Key", "keyConsec")
+	slider(consec, 92, "Unblock Lead", "consecLead", 0, 200, 5, " ms")
+	NicheComp.consecStat = label(consec, "0 blocked", 13, 128, 242, 17, 10, COLORS.dim)
 
 	-- Macro: one card per combo.
 	for index, combo in ipairs(Macro.combos) do
@@ -1400,22 +2000,26 @@ local function build()
 	end
 
 	-- Settings: how the key acts, and the menu.
-	local mode = card(pages.Settings, "Auto Block Key", 10, 18, 268, 104)
-	label(mode, "Key mode", 13, 37, 120, 19, 11)
-	local modeButton
-	modeButton = button(mode, settings.holdMode and "Hold" or "Toggle", 180, 37, 74, 19, COLORS.window, function()
-		settings.holdMode = not settings.holdMode
-		NicheComp.held = false
-		modeButton.Text = settings.holdMode and "Hold" or "Toggle"
-		refreshStatus()
-		Config.queueSave()
-	end)
-	outline(modeButton)
-	local note = label(mode, "Toggle: the key switches Auto Block on or off. Hold: it runs only while the key is down.", 13, 62, 242, 34, 9, COLORS.dim)
+	local mode = card(pages.Settings, "Key Modes", 10, 18, 268, 148)
+	for index, feature in ipairs(FEATURES) do
+		local y = 37 + (index - 1) * 25
+		label(mode, feature.name, 13, y, 160, 19, 11)
+		local modeButton
+		modeButton = button(mode, settings[feature.hold] and "Hold" or "Toggle", 180, y, 74, 19, COLORS.window, function()
+			settings[feature.hold] = not settings[feature.hold]
+			NicheComp.held[feature.flag] = false
+			modeButton.Text = settings[feature.hold] and "Hold" or "Toggle"
+			refreshStatus()
+			Config.queueSave()
+		end)
+		outline(modeButton)
+	end
+
+	local note = label(mode, "Toggle: the key switches the feature on or off. Hold: it runs only while the key is down.", 13, 112, 242, 34, 9, COLORS.dim)
 	note.TextWrapped = true
 	note.TextYAlignment = Enum.TextYAlignment.Top
 
-	local menu = card(pages.Settings, "Menu", 10, 132, 268, 96)
+	local menu = card(pages.Settings, "Menu", 10, 174, 268, 96)
 	keybind(menu, 37, "Menu Key", "keyMenu")
 	button(menu, "Unload Niche Comp", 13, 64, 242, 22, COLORS.accent, function()
 		NicheComp.detach()
@@ -1488,17 +2092,19 @@ local function build()
 			end
 		end
 
-		-- Auto Block's key: in Hold mode it runs Auto Block while it is down, otherwise it switches it on or off.
-		if name == settings.keyBlock then
-			if settings.holdMode then
-				NicheComp.held = true
-			else
-				settings.autoBlock = not settings.autoBlock
-				NicheComp.painters.autoBlock()
-				Config.queueSave()
-			end
+		-- A feature's key: in Hold mode it runs the feature while it is down, otherwise it switches it on or off.
+		for _, feature in ipairs(FEATURES) do
+			if name == settings[feature.key] then
+				if settings[feature.hold] then
+					NicheComp.held[feature.flag] = true
+				else
+					settings[feature.flag] = not settings[feature.flag]
+					NicheComp.painters[feature.flag]()
+					Config.queueSave()
+				end
 
-			refreshStatus()
+				refreshStatus()
+			end
 		end
 	end)
 
@@ -1508,9 +2114,11 @@ local function build()
 		end
 
 		local name = input.KeyCode.Name
-		if name == settings.keyBlock and NicheComp.held then
-			NicheComp.held = false
-			refreshStatus()
+		for _, feature in ipairs(FEATURES) do
+			if name == settings[feature.key] and NicheComp.held[feature.flag] then
+				NicheComp.held[feature.flag] = false
+				refreshStatus()
+			end
 		end
 
 		-- Block stays up through a physical release of the key while a swing is still being held against.
@@ -1525,6 +2133,8 @@ local function build()
 
 	-- A new character starts with nothing held.
 	connect(localPlayer.CharacterRemoving, function()
+		Shove.reset()
+		Consec.reset()
 		AutoBlock.reset()
 		Block.reset(false)
 	end)
@@ -1538,7 +2148,10 @@ local function build()
 			NicheComp.pass = (NicheComp.pass or 0) + 1
 		end
 
-		NicheComp.guard("autoblock", AutoBlock.step, now, getSelf())
+		local myPos = getSelf()
+		NicheComp.guard("autoblock", AutoBlock.step, now, myPos)
+		NicheComp.guard("consec", Consec.step, now, myPos)
+		NicheComp.guard("shove", Shove.step, now, myPos)
 		NicheComp.guard("block", Block.update, now)
 	end
 
