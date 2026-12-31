@@ -45,6 +45,7 @@ local Config = {}
 local Gui = { refreshers = {}, tabs = {}, themed = {}, dragging = nil, capture = nil }
 local Macros = { list = {}, selected = 1, counter = 0 }
 local Notify = { lastText = nil, lastAt = 0, order = 0 }
+local AutoBlock = { list = {}, count = 0 }
 
 -- State.
 local localPlayer = playersService.LocalPlayer
@@ -1882,7 +1883,6 @@ end
 -- Block: every swing owns its own hold, and block is down while any hold is. Block that the player holds with the key is
 -- never pressed again or let go of from here.
 local Block = { holding = false, holds = {} }
-local AutoBlock = { list = {}, count = 0 }
 
 ---Press or let go of block to match the holds.
 ---@param now number
