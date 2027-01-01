@@ -51,6 +51,8 @@ local DEFAULTS = {
 	blockKey = "None",
 	blockRange = 12,
 	blockHold = 40,
+	recorder = true,
+	blockPredict = 0,
 	shoveM1 = false,
 	shoveFace = true,
 	shoveKey = "None",
@@ -75,6 +77,7 @@ local DEFAULTS = {
 local RANGES = {
 	blockRange = { 5, 30 },
 	blockHold = { 0, 150 },
+	blockPredict = { 0, 300 },
 	shoveDelay = { 0, 150 },
 	sideCloseRange = { 0, 40 },
 	sideCloseDelay = { 0, 300 },
@@ -1094,6 +1097,14 @@ function Gui.build()
 	Gui.keybind(block, "Key", "blockKey")
 	Gui.slider(block, "Block range", "blockRange", " studs")
 	Gui.slider(block, "Hold after swing", "blockHold", " ms")
+	Gui.slider(block, "Reach look-ahead", "blockPredict", " ms", "Off")
+	Gui.toggle(block, "Recorder", "recorder")
+	Gui.button(block, "Export log", function()
+		local path = Crust.recorder.export()
+		print(Crust.recorder.report())
+		Gui.toast(path and ("Log saved to " .. path) or "Could not save the log")
+	end)
+	Gui.note(block, "Look-ahead counts a swing as in range when the enemy would be inside your block range that many ms from now at its current speed. It only widens reach, and Off keeps the old behavior. The recorder notes every swing, every skipped block and every hit you take, and writes them to Crust/logs. It never changes what blocks.")
 	Crust.blockStat = Gui.note(block, "0 blocked")
 	Gui.note(block, "Blocks M1 swings and M1 uppercuts the frame they start, only when they can hit you. Hold: how long block stays up after a swing.")
 
@@ -1337,6 +1348,293 @@ local AutoBlock = { list = {}, count = 0 }
 local Enemies = { byModel = {}, syncAt = 0 }
 local pingAt, pingValue = -1, 0
 
+-- Recorder: one line per event in a ring buffer, exported as JSON lines. It only reads; it never changes a decision.
+local RECORDER_MAX = 4000
+local RECORDER_FOLDER = FOLDER .. "/logs"
+local HIT_WINDOW = 1.2
+
+local Recorder = {
+	events = {},
+	head = 0,
+	size = 0,
+	dropped = 0,
+	startedAt = os.clock(),
+	stats = {},
+	swings = {},
+	nextId = 0,
+	source = "event",
+	candidates = {},
+	lastReason = setmetatable({}, { __mode = "k" }),
+	frames = { count = 0, total = 0, worst = 0, swept = 0, at = os.clock() },
+	frameAll = { count = 0, total = 0, worst = 0 },
+}
+Crust.recorder = Recorder
+
+---Round a number to some decimal places.
+---@param value number
+---@param places number
+---@return number
+local function roundTo(value, places)
+	local scale = 10 ^ places
+	return math.floor(value * scale + 0.5) / scale
+end
+
+---Add one event to the ring.
+---@param kind string
+---@param fields table?
+function Recorder.log(kind, fields)
+	if not Settings.recorder then
+		return
+	end
+
+	fields = fields or {}
+	fields.k = kind
+	fields.t = roundTo(os.clock() - Recorder.startedAt, 3)
+
+	Recorder.head = Recorder.head % RECORDER_MAX + 1
+	if Recorder.size < RECORDER_MAX then
+		Recorder.size += 1
+	else
+		Recorder.dropped += 1
+	end
+
+	Recorder.events[Recorder.head] = fields
+	Recorder.stats[kind] = (Recorder.stats[kind] or 0) + 1
+end
+
+---Add an event with a reason, once per owner until the reason changes.
+---@param owner table
+---@param kind string
+---@param code string
+---@param fields table
+function Recorder.note(owner, kind, code, fields)
+	if not Settings.recorder or Recorder.lastReason[owner] == code then
+		return
+	end
+
+	Recorder.lastReason[owner] = code
+	fields.r = code
+	Recorder.stats["R:" .. code] = (Recorder.stats["R:" .. code] or 0) + 1
+	Recorder.log(kind, fields)
+end
+
+---Note a block key going down or up, from the one place keys are sent.
+---@param goal string
+---@param ok boolean
+function Recorder.key(goal, ok)
+	if goal ~= "KeyPress" and goal ~= "KeyRelease" then
+		return
+	end
+
+	local now = os.clock()
+	if goal == "KeyPress" then
+		Recorder.pressAt = now
+		Recorder.log("PRESS", { ok = ok })
+	else
+		Recorder.log("RELEASE", { ok = ok, held = Recorder.pressAt and roundTo(now - Recorder.pressAt, 3) or nil })
+		Recorder.pressAt = nil
+	end
+end
+
+---A health drop of ours, with the swings that were in progress and what became of each.
+---@param damage number
+function Recorder.hit(damage)
+	if not Settings.recorder then
+		return
+	end
+
+	local now = os.clock()
+	local character = localPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local swings, outcome, newest = {}, "MISSED", nil
+
+	for index = #Recorder.swings, 1, -1 do
+		local swing = Recorder.swings[index]
+		if now - swing.at > HIT_WINDOW then
+			break
+		end
+
+		local item = swing.item
+		table.insert(swings, {
+			id = swing.id,
+			e = swing.enemy,
+			a = swing.anim,
+			since = roundTo(now - swing.at, 3),
+			pressedAgo = item.holdAt and roundTo(now - item.holdAt, 3) or nil,
+			holding = item.holding,
+			r = item.reason,
+		})
+		newest = newest or item
+	end
+
+	if newest then
+		if newest.holdAt then
+			outcome = Block.holding and "INEFFECTIVE" or "RELEASED_EARLY"
+		else
+			outcome = "IGNORED"
+		end
+	end
+
+	local near, marker
+	if root then
+		for model, record in pairs(Enemies.byModel) do
+			if record.ready and record.root and record.root.Parent then
+				local dx, dz = record.root.Position.X - root.Position.X, record.root.Position.Z - root.Position.Z
+				local distance = math.sqrt(dx * dx + dz * dz)
+				if not near or distance < near then
+					near = distance
+				end
+
+				if distance <= 20 and model:FindFirstChild("M1ing") then
+					marker = true
+				end
+			end
+		end
+	end
+
+	Recorder.stats["HIT:" .. outcome] = (Recorder.stats["HIT:" .. outcome] or 0) + 1
+	Recorder.log("HIT", {
+		dmg = roundTo(damage, 1),
+		o = outcome,
+		blk = Block.holding,
+		f = userInputService:IsKeyDown(BLOCK_KEY),
+		near = near and roundTo(near, 1) or nil,
+		mk = marker,
+		swings = swings,
+	})
+end
+
+---Follow the health of one character of ours.
+---@param character Model
+function Recorder.watch(character)
+	local humanoid = character:WaitForChild("Humanoid", 5)
+	if not humanoid then
+		return
+	end
+
+	local last = humanoid.Health
+	humanoid.HealthChanged:Connect(function(health)
+		local drop = last - health
+		last = health
+		if drop > 0 and not Crust.dead then
+			pcall(Recorder.hit, drop)
+		end
+	end)
+end
+
+---Count one run of the combat step.
+---@param seconds number
+function Recorder.frame(seconds)
+	if not Settings.recorder then
+		return
+	end
+
+	local frames, all = Recorder.frames, Recorder.frameAll
+	frames.count += 1
+	frames.total += seconds
+	all.count += 1
+	all.total += seconds
+	if seconds > frames.worst then
+		frames.worst = seconds
+	end
+
+	if seconds > all.worst then
+		all.worst = seconds
+	end
+
+	local now = os.clock()
+	if now - frames.at >= 5 then
+		Recorder.log("FRAME", {
+			n = frames.count,
+			avgMs = roundTo(frames.total / frames.count * 1000, 3),
+			worstMs = roundTo(frames.worst * 1000, 3),
+			swept = frames.swept,
+		})
+		frames.count, frames.total, frames.worst, frames.swept, frames.at = 0, 0, 0, 0, now
+	end
+end
+
+---The numbers of the session so far.
+---@return table
+function Recorder.summary()
+	local all = Recorder.frameAll
+	return {
+		seconds = roundTo(os.clock() - Recorder.startedAt, 1),
+		dropped = Recorder.dropped,
+		counts = Recorder.stats,
+		candidates = Recorder.candidates,
+		frameAvgMs = all.count > 0 and roundTo(all.total / all.count * 1000, 3) or 0,
+		frameWorstMs = roundTo(all.worst * 1000, 3),
+	}
+end
+
+---The session in a few lines of text.
+---@return string
+function Recorder.report()
+	local stats = Recorder.stats
+	local summary = Recorder.summary()
+	local lines = {
+		string.format("[crust] session %ss, %d events kept (%d dropped)", summary.seconds, Recorder.size, Recorder.dropped),
+		string.format("[crust] swings %d, presses %d, hits taken %d", stats.SWING or 0, stats.PRESS or 0, stats.HIT or 0),
+		string.format(
+			"[crust] hits: missed %d, ignored %d, ineffective %d, released early %d",
+			stats["HIT:MISSED"] or 0,
+			stats["HIT:IGNORED"] or 0,
+			stats["HIT:INEFFECTIVE"] or 0,
+			stats["HIT:RELEASED_EARLY"] or 0
+		),
+		string.format("[crust] replays followed %d", stats.REPLAY or 0),
+		string.format("[crust] combat step avg %s ms, worst %s ms", summary.frameAvgMs, summary.frameWorstMs),
+	}
+
+	local reasons = {}
+	for key, count in pairs(stats) do
+		if key:sub(1, 2) == "R:" then
+			table.insert(reasons, key:sub(3) .. " " .. count)
+		end
+	end
+
+	table.sort(reasons)
+	if #reasons > 0 then
+		table.insert(lines, "[crust] reasons: " .. table.concat(reasons, ", "))
+	end
+
+	return table.concat(lines, "\n")
+end
+
+---Write the ring and the summary to Crust/logs as JSON lines.
+---@return string? path
+function Recorder.export()
+	if not (writefile and makefolder) then
+		warn("[crust] this executor cannot write files")
+		return nil
+	end
+
+	if not (isfolder and isfolder(FOLDER)) then
+		makefolder(FOLDER)
+	end
+
+	if not (isfolder and isfolder(RECORDER_FOLDER)) then
+		makefolder(RECORDER_FOLDER)
+	end
+
+	local lines = {}
+	local first = Recorder.size < RECORDER_MAX and 1 or Recorder.head % RECORDER_MAX + 1
+	for offset = 0, Recorder.size - 1 do
+		local event = Recorder.events[(first - 1 + offset) % RECORDER_MAX + 1]
+		local success, encoded = pcall(httpService.JSONEncode, httpService, event)
+		if success then
+			table.insert(lines, encoded)
+		end
+	end
+
+	table.insert(lines, httpService:JSONEncode({ k = "SUMMARY", data = Recorder.summary() }))
+
+	local path = string.format("%s/session-%d.jsonl", RECORDER_FOLDER, os.time())
+	writefile(path, table.concat(lines, "\n"))
+	return path
+end
+
 ---Whether Side Dash M1 is running right now: one of its modes is on, and it was not switched off with its key.
 ---@return boolean
 local function sideOn()
@@ -1373,10 +1671,12 @@ local function send(payload)
 	local character = localPlayer.Character
 	local communicate = character and character:FindFirstChild("Communicate")
 	if not communicate then
+		Recorder.key(payload.Goal, false)
 		return false
 	end
 
 	communicate:FireServer(payload)
+	Recorder.key(payload.Goal, true)
 	return true
 end
 
@@ -1426,6 +1726,140 @@ local function answerable(record)
 	return record.root.Parent ~= nil and record.humanoid.Health > 0 and not hasChild(record.model, IGNORE_ENEMY)
 end
 
+---Why a gate is closed for an enemy we could otherwise answer.
+---@param record table
+---@return string code, string? which
+function Recorder.whyBlocked(record)
+	local character = localPlayer.Character
+	if not character or selfDown() then
+		return "GATE_DOWN"
+	end
+
+	for _, child in ipairs(character:GetChildren()) do
+		if IGNORE_LOCAL[child.Name] then
+			return "GATE_LOCAL_STATE", child.Name
+		end
+	end
+
+	if not record.root.Parent or record.humanoid.Health <= 0 then
+		return "GATE_ENEMY_DOWN"
+	end
+
+	for _, child in ipairs(record.model:GetChildren()) do
+		if IGNORE_ENEMY[child.Name] then
+			return "GATE_ENEMY_STATE", child.Name
+		end
+	end
+
+	return "GATE_OTHER"
+end
+
+---The angle between where the enemy faces and the way to us, in degrees.
+---@param record table
+---@param toMe Vector3
+---@return number?
+function Recorder.aim(record, toMe)
+	local look = record.root.CFrame.LookVector * FLAT
+	if look.Magnitude < 0.01 or toMe.Magnitude < 0.01 then
+		return nil
+	end
+
+	return roundTo(math.deg(math.acos(math.clamp(look.Unit:Dot(toMe.Unit), -1, 1))), 0)
+end
+
+---The angle between where we face and the way to the enemy, in degrees.
+---@param toMe Vector3 the ground vector from the enemy to us
+---@return number?
+function Recorder.facing(toMe)
+	local root = getRoot()
+	if not root or toMe.Magnitude < 0.01 then
+		return nil
+	end
+
+	local look = root.CFrame.LookVector * FLAT
+	if look.Magnitude < 0.01 then
+		return nil
+	end
+
+	return roundTo(math.deg(math.acos(math.clamp(look.Unit:Dot(-toMe.Unit), -1, 1))), 0)
+end
+
+---Record what became of a swing on the frame it was judged and not yet answered, or answered.
+---@param item table
+---@param record table
+---@param toMe Vector3
+---@param distance number
+---@param later number? the distance in 100 ms at the current speeds
+---@param inRange boolean
+---@param aimed boolean
+---@param ready boolean
+---@param focused boolean
+---@param now number
+function Recorder.decision(item, record, toMe, distance, later, inRange, aimed, ready, focused, now)
+	if not Settings.recorder then
+		return
+	end
+
+	local code, which
+	if item.holding then
+		code = "POLICY_SPAN"
+	elseif not inRange then
+		code = "OUT_OF_REACH"
+	elseif not aimed then
+		code = "NOT_AIMED_AT_US"
+	elseif not ready then
+		code, which = Recorder.whyBlocked(record)
+	elseif not focused then
+		code = "GATE_FOCUS"
+	else
+		return
+	end
+
+	item.reason = code
+	local fields = { id = item.id, d = roundTo(distance, 1), pd = later and roundTo(later, 1) or nil, ang = Recorder.aim(record, toMe), face = Recorder.facing(toMe), x = which }
+	if item.holding then
+		fields.seen = roundTo(now - item.startedAt, 3)
+		fields.left = roundTo(item.endsAt - now, 3)
+	end
+
+	Recorder.note(item, "DECIDE", code, fields)
+end
+
+---A swing stopped being followed.
+---@param item table
+---@param code string
+function Recorder.done(item, code)
+	if not Settings.recorder then
+		return
+	end
+
+	Recorder.log("END", { id = item.id, r = code, pressed = item.holdAt ~= nil, held = item.holdAt and roundTo(os.clock() - item.holdAt, 3) or nil })
+end
+
+---Say why block was wanted and not pressed.
+---@param now number
+function Recorder.gate(now)
+	if not Settings.recorder or Block.holding then
+		Recorder.lastReason[Block] = nil
+		return
+	end
+
+	local code
+	if now < Block.pausedUntil then
+		code = "GATE_OWN_M1"
+	elseif userInputService:IsKeyDown(BLOCK_KEY) then
+		code = "GATE_USER_F"
+	elseif selfDown() then
+		code = "GATE_DOWN"
+	end
+
+	if code then
+		Recorder.note(Block, "GATE", code, {})
+	else
+		Recorder.lastReason[Block] = nil
+	end
+end
+
 ---Press or let go of block to match the holds.
 ---@param now number
 function Block.update(now)
@@ -1439,6 +1873,7 @@ function Block.update(now)
 	end
 
 	if wanted then
+		Recorder.gate(now)
 		if not Block.holding and now >= Block.pausedUntil and not userInputService:IsKeyDown(BLOCK_KEY) and not selfDown() then
 			Block.holding = send(PRESS)
 		end
@@ -1515,6 +1950,108 @@ local function pingLead(now)
 	return pingValue
 end
 
+---A swing is followed: note it and keep it for the hits that may follow.
+---@param item table
+---@param record table
+---@param track AnimationTrack?
+function Recorder.swingStart(item, record, track)
+	Recorder.nextId += 1
+	item.id = Recorder.nextId
+	if not Settings.recorder then
+		return
+	end
+
+	local now = os.clock()
+	while #Recorder.swings > 0 and now - Recorder.swings[1].at > 3 do
+		table.remove(Recorder.swings, 1)
+	end
+
+	local anim = track and animationNumber(track) or "marker"
+	table.insert(Recorder.swings, { id = item.id, item = item, enemy = record.model.Name, anim = anim, at = now })
+
+	local root = getRoot()
+	local distance
+	if root and record.root then
+		local dx, dz = record.root.Position.X - root.Position.X, record.root.Position.Z - root.Position.Z
+		distance = math.sqrt(dx * dx + dz * dz)
+	end
+
+	Recorder.log("SWING", {
+		id = item.id,
+		e = record.model.Name,
+		a = anim,
+		s = track and Recorder.source or "marker",
+		tp = track and roundTo(track.TimePosition, 3) or nil,
+		len = track and roundTo(track.Length, 3) or nil,
+		spd = track and roundTo(track.Speed, 2) or nil,
+		ping = roundTo(item.ping, 3),
+		d = distance and roundTo(distance, 1) or nil,
+	})
+end
+
+---An M1 track the game played again while the last play of it was still remembered: it is a new swing, and it is
+---followed like any other. The game reuses one track object for the same animation.
+---@param record table
+---@param track AnimationTrack
+---@param id string
+---@return boolean restarted
+function AutoBlock.restarted(record, track, id)
+	local was = record.blockStart[track]
+	if not was or not isM1Animation(id) then
+		return false
+	end
+
+	local playStart = os.clock() - track.TimePosition / (track.Speed > 0 and track.Speed or 1)
+	if playStart - was <= 0.15 then
+		return false
+	end
+
+	Recorder.log("REPLAY", { e = record.model.Name, a = tonumber(id), gap = roundTo(playStart - was, 3) })
+	return true
+end
+
+---How far an enemy will be across the ground after some seconds, if it and we keep our speed.
+---@param record table
+---@param toMe Vector3 the ground vector from the enemy to us
+---@param distance number
+---@param seconds number
+---@return number
+local function predictedDistance(record, toMe, distance, seconds)
+	if seconds <= 0 or distance < 0.01 then
+		return distance
+	end
+
+	local root = getRoot()
+	if not root then
+		return distance
+	end
+
+	local closing = ((record.root.AssemblyLinearVelocity - root.AssemblyLinearVelocity) * FLAT):Dot(toMe.Unit)
+	return math.max(distance - closing * seconds, 0)
+end
+
+---An animation that is not in the M1 list started while the game's M1 marker was on the enemy: a possible missing id.
+---@param record table
+---@param track AnimationTrack
+---@param id string
+function Recorder.candidate(record, track, id)
+	if not Settings.recorder then
+		return
+	end
+
+	local marker = record.m1ing
+	local number = tonumber(id)
+	if not (number and marker and marker.Parent) or OTHER_IDS[number] or track.TimePosition >= 0.3 then
+		return
+	end
+
+	local seen = Recorder.candidates[number]
+	Recorder.candidates[number] = (seen or 0) + 1
+	if not seen then
+		Recorder.log("CAND", { e = record.model.Name, a = number, tp = roundTo(track.TimePosition, 3) })
+	end
+end
+
 ---Whether an enemy is within this many studs across the ground, without making any vectors.
 ---@param record table
 ---@param myPos Vector3
@@ -1578,12 +2115,14 @@ end
 local function blockJudge(item, now, myPos)
 	local record, track = item.record, item.track
 	if not record.alive or not record.root.Parent or selfDown() then
+		Recorder.done(item, "ENEMY_GONE_OR_SELF_DOWN")
 		blockCut(item)
 		return true
 	end
 
 	-- A swing that was cut short stops blocking at once, however much of its track was left.
 	if swingCancelled(record) or (track and not track.IsPlaying and now < item.endsAt - CUT_SLACK) then
+		Recorder.done(item, "SWING_CANCELLED")
 		blockCut(item)
 		return true
 	end
@@ -1603,6 +2142,7 @@ local function blockJudge(item, now, myPos)
 	end
 
 	if now >= item.endsAt + settle then
+		Recorder.done(item, "SWING_END")
 		blockCut(item)
 		return true
 	end
@@ -1610,6 +2150,7 @@ local function blockJudge(item, now, myPos)
 	local distance, toMe = flatOffset(record, myPos)
 	if item.holding then
 		if distance > item.range + RELEASE_PAST then
+			Recorder.done(item, "RELEASE_RANGE")
 			blockCut(item)
 			return true
 		end
@@ -1622,8 +2163,14 @@ local function blockJudge(item, now, myPos)
 		return false
 	end
 
-	local aimed = distance <= item.range and swingAimed(record, toMe, distance)
-	if aimed and answerable(record) and not (isrbxactive and not isrbxactive()) then
+	local lookAhead = Settings.blockPredict / 1000
+	local reach = predictedDistance(record, toMe, distance, lookAhead)
+	local inRange = distance <= item.range or reach <= item.range
+	local later = Settings.recorder and predictedDistance(record, toMe, distance, 0.1) or nil
+	local aimed = inRange and swingAimed(record, toMe, distance)
+	local ready = aimed and answerable(record)
+	local focused = not (isrbxactive and not isrbxactive())
+	if aimed and ready and focused then
 		item.holding = true
 		item.holdAt = now
 		AutoBlock.count += 1
@@ -1639,6 +2186,7 @@ local function blockJudge(item, now, myPos)
 		end
 	end
 
+	Recorder.decision(item, record, toMe, distance, later, inRange, aimed, ready, focused, now)
 	return false
 end
 
@@ -1660,6 +2208,7 @@ local function blockAdd(record, track, marker)
 	end
 
 	table.insert(AutoBlock.list, item)
+	Recorder.swingStart(item, record, track)
 
 	-- Judged on the spot, so the block goes up on the frame the swing is seen.
 	local root = getRoot()
@@ -1677,21 +2226,36 @@ end
 ---@param track AnimationTrack
 ---@param id string
 function AutoBlock.onTrack(record, track, id)
-	if not active() or not record.ready or not record.alive or record.blockDone[track] or not track.IsPlaying then
+	if not active() or not record.ready or not record.alive or not track.IsPlaying then
 		return
 	end
 
+	-- A track the game plays again is a new swing once the last play of it has restarted.
+	if record.blockDone[track] then
+		if not AutoBlock.restarted(record, track, id) then
+			return
+		end
+
+		record.blockDone[track] = nil
+	end
+
 	if not isM1Animation(id) then
+		Recorder.candidate(record, track, id)
 		return
 	end
 
 	record.blockDone[track] = true
+	record.blockStart[track] = os.clock() - track.TimePosition / (track.Speed > 0 and track.Speed or 1)
 	pcall(function()
 		local connection
 		connection = track.Stopped:Connect(function()
 			connection:Disconnect()
+			local playStart = record.blockStart[track]
 			task.delay(0.3, function()
-				record.blockDone[track] = nil
+				-- A newer play of the same track keeps its own mark.
+				if record.blockStart[track] == playStart then
+					record.blockDone[track] = nil
+				end
 			end)
 		end)
 	end)
@@ -1703,6 +2267,7 @@ function AutoBlock.onTrack(record, track, id)
 			local length = track.Length > 0 and track.Length or FALLBACK
 			item.track = track
 			item.endsAt = os.clock() - track.TimePosition / speed + length / speed
+			Recorder.log("ATTACH", { id = item.id, a = animationNumber(track), tp = roundTo(track.TimePosition, 3) })
 			return
 		end
 	end
@@ -2341,6 +2906,44 @@ function Consec.reset()
 	table.clear(Consec.list)
 end
 
+---Hand one track to the features that are not part of the M1 block. An error in them stays in them.
+---@param record table
+---@param track AnimationTrack
+---@param id string
+local function legacyOnTrack(record, track, id)
+	Shove.onTrack(record, track, id)
+	SideDash.onTrack(record, track, id)
+	Consec.onTrack(record, track, id)
+end
+
+---Drop what Shove and Side Dash were about to do when they are switched off.
+local function legacyReset()
+	if not Settings.shoveM1 and (#Shove.list > 0 or #Shove.again > 0) then
+		Shove.reset()
+	end
+
+	if not sideOn() and #SideDash.list > 0 then
+		SideDash.reset()
+	end
+end
+
+---Answer with the features that are not part of the M1 block.
+---@param now number
+---@param root BasePart
+---@param myPos Vector3
+local function legacyAnswer(now, root, myPos)
+	if Settings.shoveM1 then
+		Shove.answer(now, myPos)
+		Shove.repeatPass(now, myPos)
+	end
+
+	if sideOn() then
+		SideDash.answer(now, myPos)
+	end
+
+	Consec.judge(now, root)
+end
+
 ---Hand an animation an enemy is playing to every feature that wants it.
 ---@param record table
 ---@param track AnimationTrack
@@ -2355,9 +2958,10 @@ local function dispatchTrack(record, track)
 	end
 
 	AutoBlock.onTrack(record, track, id)
-	Shove.onTrack(record, track, id)
-	SideDash.onTrack(record, track, id)
-	Consec.onTrack(record, track, id)
+
+	if Settings.shoveM1 or sideOn() or Settings.consecBlock then
+		guard("legacy", legacyOnTrack, record, track, id)
+	end
 end
 
 ---Read every enemy near enough once, and find the swings, shoves and strings nothing announced.
@@ -2383,9 +2987,13 @@ local function scan(now, myPos)
 
 	for _, record in pairs(Enemies.byModel) do
 		if record.ready and record.alive and record.root.Parent and isNear(record, myPos, reach) then
+			Recorder.source = "sweep"
+			Recorder.frames.swept += 1
 			for _, track in ipairs(record.source:GetPlayingAnimationTracks()) do
 				dispatchTrack(record, track)
 			end
+
+			Recorder.source = "event"
 
 			if wantBlock then
 				local marker = record.model:FindFirstChild("M1ing")
@@ -2398,36 +3006,31 @@ local function scan(now, myPos)
 			if wantShove then
 				local marker = record.model:FindFirstChild("Shove", true)
 				if marker then
-					Shove.onMarker(record, marker)
+					guard("legacy", Shove.onMarker, record, marker)
 				end
 			end
 
 			if wantSide then
 				local marker = record.model:FindFirstChild(SIDE_MARKER)
 				if marker then
-					SideDash.onMarker(record, marker)
+					guard("legacy", SideDash.onMarker, record, marker)
 				end
 			end
 		end
 	end
 end
 
----One pass of every feature: find, judge, answer, and keep block in step with the holds.
+---One pass of every feature: find, judge, answer, and keep block in step with the holds. The M1 block and the legacy
+---features run in their own guards, so a failure in one never stops the other or leaves block stuck down.
 ---@param now number
 local function combatStep(now)
-	faceApply()
+	guard("legacy", faceApply)
 
 	if not active() and #AutoBlock.list > 0 then
 		AutoBlock.reset()
 	end
 
-	if not Settings.shoveM1 and (#Shove.list > 0 or #Shove.again > 0) then
-		Shove.reset()
-	end
-
-	if not sideOn() and #SideDash.list > 0 then
-		SideDash.reset()
-	end
+	guard("legacy", legacyReset)
 
 	local root = getRoot()
 	if not root then
@@ -2435,20 +3038,10 @@ local function combatStep(now)
 	end
 
 	local myPos = root.Position
-	scan(now, myPos)
-	AutoBlock.judge(now, root)
-
-	if Settings.shoveM1 then
-		Shove.answer(now, myPos)
-		Shove.repeatPass(now, myPos)
-	end
-
-	if sideOn() then
-		SideDash.answer(now, myPos)
-	end
-
-	Consec.judge(now, root)
-	Block.update(now)
+	guard("scan", scan, now, myPos)
+	guard("judge", AutoBlock.judge, now, root)
+	guard("legacy", legacyAnswer, now, root, myPos)
+	guard("hold", Block.update, now)
 end
 
 ---Listen to one fighter.
@@ -2462,7 +3055,7 @@ function Enemies.add(model)
 		return
 	end
 
-	local record = { model = model, alive = true, ready = false, connections = {}, listened = {}, blockDone = setmetatable({}, { __mode = "k" }), shoveDone = setmetatable({}, { __mode = "k" }), sideDone = setmetatable({}, { __mode = "k" }), consecDone = setmetatable({}, { __mode = "k" }) }
+	local record = { model = model, alive = true, ready = false, connections = {}, listened = {}, blockDone = setmetatable({}, { __mode = "k" }), blockStart = setmetatable({}, { __mode = "k" }), shoveDone = setmetatable({}, { __mode = "k" }), sideDone = setmetatable({}, { __mode = "k" }), consecDone = setmetatable({}, { __mode = "k" }) }
 	Enemies.byModel[model] = record
 
 	task.spawn(function()
@@ -2585,12 +3178,23 @@ end
 
 ---Run the auto block once per frame.
 local function onStep()
-	guard("combat", combatStep, os.clock())
+	local began = os.clock()
+	guard("combat", combatStep, began)
+	Recorder.frame(os.clock() - began)
 end
 
 ---Start the combat code: the fighters, the two passes of every frame, and a clean slate for every new character.
 local function startCombat()
 	Enemies.start()
+
+	-- Every health drop of ours is recorded with the swings that were in progress.
+	if localPlayer.Character then
+		task.spawn(Recorder.watch, localPlayer.Character)
+	end
+
+	connect(localPlayer.CharacterAdded, function(character)
+		task.spawn(Recorder.watch, character)
+	end)
 
 	-- A new character starts with nothing held.
 	connect(localPlayer.CharacterRemoving, function()
