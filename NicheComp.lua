@@ -18,7 +18,7 @@ local runService = game:GetService("RunService")
 local statsService = game:GetService("Stats")
 
 -- Constants.
-local VERSION = "1.3"
+local VERSION = "1.5"
 local FOLDER = "Crust"
 local CONFIG_PATH = "Crust/config.json"
 local PANIC_KEY = Enum.KeyCode.End
@@ -51,6 +51,9 @@ local DEFAULTS = {
 	blockKey = "None",
 	blockRange = 12,
 	blockHold = 40,
+	blockPolicy = "Window",
+	windowLead = 120,
+	windowTail = 60,
 	recorder = true,
 	blockPredict = 0,
 	shoveM1 = false,
@@ -77,6 +80,8 @@ local DEFAULTS = {
 local RANGES = {
 	blockRange = { 5, 30 },
 	blockHold = { 0, 150 },
+	windowLead = { 0, 200 },
+	windowTail = { 0, 150 },
 	blockPredict = { 0, 300 },
 	shoveDelay = { 0, 150 },
 	sideCloseRange = { 0, 40 },
@@ -89,6 +94,7 @@ local RANGES = {
 
 local OPTIONS = {
 	blockMode = { "Toggle", "Hold" },
+	blockPolicy = { "Window", "Span" },
 }
 
 -- A short line under each page name.
@@ -1096,7 +1102,10 @@ function Gui.build()
 	Gui.segment(block, "Mode", "blockMode")
 	Gui.keybind(block, "Key", "blockKey")
 	Gui.slider(block, "Block range", "blockRange", " studs")
-	Gui.slider(block, "Hold after swing", "blockHold", " ms")
+	Gui.segment(block, "Policy", "blockPolicy")
+	Gui.slider(block, "Window lead", "windowLead", " ms")
+	Gui.slider(block, "Window tail", "windowTail", " ms")
+	Gui.slider(block, "Hold after swing", "blockHold", " ms", "Off")
 	Gui.slider(block, "Reach look-ahead", "blockPredict", " ms", "Off")
 	Gui.toggle(block, "Recorder", "recorder")
 	Gui.button(block, "Export log", function()
@@ -1106,7 +1115,7 @@ function Gui.build()
 	end)
 	Gui.note(block, "Look-ahead counts a swing as in range when the enemy would be inside your block range that many ms from now at its current speed. It only widens reach, and Off keeps the old behavior. The recorder notes every swing, every skipped block and every hit you take, and writes them to Crust/logs. It never changes what blocks.")
 	Crust.blockStat = Gui.note(block, "0 blocked")
-	Gui.note(block, "Blocks M1 swings and M1 uppercuts the frame they start, only when they can hit you. Hold: how long block stays up after a swing.")
+	Gui.note(block, "Blocks M1 swings and M1 uppercuts the frame they start, only when they can hit you. Window: for M1s with a measured hit time, block goes up Window lead before the hit and drops Window tail after it, so it is down the rest of the swing; other animations are held whole (Span). Hold after swing only applies to Span.")
 
 	local shove = Gui.card(right, "Shove M1")
 	Gui.toggle(shove, "Enabled", "shoveM1")
@@ -1252,18 +1261,12 @@ local OTHER_IDS = {
 }
 
 -- Auto block tuning: how often the folder is matched against the fighters listened to, how far past the range fighters
--- are still watched, the aim cone (widened by how much of the view our body fills, never past the maximum) and how wide
--- it is up close, how far past the range a held block lasts, how long a track may stop before its end and still count as
+-- are still watched, how far past the range a held block lasts, how long a track may stop before its end and still count as
 -- cut short, how long a marker's hold is renewed for and the longest a marker swing is followed, how long a swing lasts
 -- when its track does not say, and the most the ping adds to a hold.
 local FLAT = Vector3.new(1, 0, 1)
 local SYNC = 1
 local SLACK = 10
-local AIM = math.rad(70)
-local AIM_MAX = math.rad(115)
-local AIM_CLOSE = math.rad(110)
-local HITBOX = 2.5
-local CLOSE = 5
 local RELEASE_PAST = 8
 local CUT_SLACK = 0.04
 local MARKER_RENEW = 0.12
@@ -1271,6 +1274,23 @@ local MARKER_MAX = 1
 local FALLBACK = 0.5
 local PING_MAX = 0.1
 local MIN_HOLD = 0.1
+
+-- Window policy, measured (session log T1, 23 M1 hits, one character): the seconds from the start of each M1 animation
+-- to the moment its hit lands on us. The spread inside one animation was 0.02 s or less. An animation not in this table
+-- is held for its whole swing (Span), the safe way, until it has been measured.
+-- The least damage counted as an M1 hit when hit times are collected (an M1 did 3 or 4 in the log; the barrage hits did 0.3).
+local M1_MIN_DAMAGE = 2
+local HIT_TIMES = {
+	[10469493270] = 0.185,
+	[10469630950] = 0.166,
+	[10469639222] = 0.241,
+	[10469643643] = 0.183,
+}
+
+-- How near an enemy is never asked to face us (the log: every aim refusal inside 9 studs that was followed by a hit was
+-- a hit from an enemy that turned during its swing), and how far off our way it may face beyond that.
+local AIM_FREE = 9
+local AIM_FAR = math.rad(135)
 
 -- Shove M1: the shove animation, how much the enemy must face us (the cosine of the angle) and how near it may be to
 -- not need to, how long before the same enemy is answered again, how long a shove stays worth answering (a late M1 is
@@ -1361,6 +1381,7 @@ local Recorder = {
 	startedAt = os.clock(),
 	stats = {},
 	swings = {},
+	hitTimes = {},
 	nextId = 0,
 	source = "event",
 	candidates = {},
@@ -1459,12 +1480,27 @@ function Recorder.hit(damage)
 			id = swing.id,
 			e = swing.enemy,
 			a = swing.anim,
+			an = item.animId,
+			ts = item.swingStart and roundTo(now - item.swingStart, 3) or nil,
 			since = roundTo(now - swing.at, 3),
 			pressedAgo = item.holdAt and roundTo(now - item.holdAt, 3) or nil,
 			holding = item.holding,
 			r = item.reason,
 		})
 		newest = newest or item
+	end
+
+	-- T1: the swing that was newest when the damage came, its age, and which animation it was.
+	if newest and newest.animId and newest.swingStart and damage >= M1_MIN_DAMAGE and now - newest.swingStart <= 0.6 then
+		local times = Recorder.hitTimes[newest.animId]
+		if not times then
+			times = {}
+			Recorder.hitTimes[newest.animId] = times
+		end
+
+		if #times < 200 then
+			table.insert(times, roundTo(now - newest.swingStart, 3))
+		end
 	end
 
 	if newest then
@@ -1554,11 +1590,31 @@ function Recorder.frame(seconds)
 	end
 end
 
----The numbers of the session so far.
+---The hit times collected so far, per animation id: how many, and the median, least and greatest seconds from the start
+---of the swing to the damage.
+---@return table
+function Recorder.hitTable()
+	local rows = {}
+	for id, times in pairs(Recorder.hitTimes) do
+		local sorted = table.clone(times)
+		table.sort(sorted)
+		rows[tostring(id)] = {
+			n = #sorted,
+			median = sorted[math.ceil(#sorted / 2)],
+			min = sorted[1],
+			max = sorted[#sorted],
+		}
+	end
+
+	return rows
+end
+
+---The counts of the session, for the log file.
 ---@return table
 function Recorder.summary()
 	local all = Recorder.frameAll
 	return {
+		hitTimes = Recorder.hitTable(),
 		seconds = roundTo(os.clock() - Recorder.startedAt, 1),
 		dropped = Recorder.dropped,
 		counts = Recorder.stats,
@@ -1586,6 +1642,17 @@ function Recorder.report()
 		string.format("[crust] replays followed %d", stats.REPLAY or 0),
 		string.format("[crust] combat step avg %s ms, worst %s ms", summary.frameAvgMs, summary.frameWorstMs),
 	}
+
+	local ids = {}
+	for id in pairs(Recorder.hitTimes) do
+		table.insert(ids, id)
+	end
+
+	table.sort(ids)
+	for _, id in ipairs(ids) do
+		local row = Recorder.hitTable()[tostring(id)]
+		table.insert(lines, string.format("[crust] hit time %d: median %s s (min %s, max %s, n %d)%s", id, row.median, row.min, row.max, row.n, HIT_TIMES[id] and "" or "  NEW"))
+	end
 
 	local reasons = {}
 	for key, count in pairs(stats) do
@@ -1802,7 +1869,7 @@ function Recorder.decision(item, record, toMe, distance, later, inRange, aimed, 
 
 	local code, which
 	if item.holding then
-		code = "POLICY_SPAN"
+		code = item.window and "POLICY_WINDOW" or "POLICY_SPAN"
 	elseif not inRange then
 		code = "OUT_OF_REACH"
 	elseif not aimed then
@@ -1818,6 +1885,7 @@ function Recorder.decision(item, record, toMe, distance, later, inRange, aimed, 
 	item.reason = code
 	local fields = { id = item.id, d = roundTo(distance, 1), pd = later and roundTo(later, 1) or nil, ang = Recorder.aim(record, toMe), face = Recorder.facing(toMe), x = which }
 	if item.holding then
+		fields.w = item.window
 		fields.seen = roundTo(now - item.startedAt, 3)
 		fields.left = roundTo(item.endsAt - now, 3)
 	end
@@ -1905,6 +1973,19 @@ function Block.cut(owner, now)
 	if Block.holds[owner] ~= nil then
 		Block.holds[owner] = nil
 		Block.update(now)
+	end
+end
+
+---Let go of block and keep it down for a moment, so an M1 of ours can go out (the game ignores an M1 while block is up).
+---Holds stay in place and block comes back on its own when the pause is over.
+---@param seconds number
+---@param now number
+---@param always boolean? let go even when this script is not holding block
+function Block.pause(seconds, now, always)
+	if always or Block.holding then
+		Block.holding = false
+		Block.pausedUntil = now + seconds
+		send(RELEASE)
 	end
 end
 
@@ -2073,14 +2154,15 @@ local function flatOffset(record, myPos)
 	return toMe.Magnitude, toMe
 end
 
----Whether a swing is meant for us: the enemy is turned our way. The cone widens with how much of the view our body
----fills, and is wide open up close.
+---Whether a swing is meant for us. Up close the enemy is never asked to face us, because an M1 turns toward its target
+---while it swings (the log: 7 of 7 hits that an aim test refused inside 9 studs landed); further out only an enemy facing
+---clearly away is left alone.
 ---@param record table
 ---@param toMe Vector3 the ground vector from the enemy to us
 ---@param distance number
 ---@return boolean
 local function swingAimed(record, toMe, distance)
-	if distance < 0.01 then
+	if distance <= AIM_FREE then
 		return true
 	end
 
@@ -2089,8 +2171,7 @@ local function swingAimed(record, toMe, distance)
 		return true
 	end
 
-	local limit = distance <= CLOSE and AIM_CLOSE or math.min(AIM + math.atan(HITBOX / distance), AIM_MAX)
-	return math.acos(math.clamp(look.Unit:Dot(toMe.Unit), -1, 1)) <= limit
+	return math.acos(math.clamp(look.Unit:Dot(toMe.Unit), -1, 1)) <= AIM_FAR
 end
 
 ---Drop one swing's hold.
@@ -2105,6 +2186,38 @@ end
 local function swingCancelled(record)
 	local model = record.model
 	return model:FindFirstChild("Ragdoll") ~= nil or model:FindFirstChild("Freeze") ~= nil or model:FindFirstChild("BeingLaunched") ~= nil
+end
+
+---How long block stays up past a swing's end: the window policy ends on its own tail, so only the ping is added.
+---@param item table
+---@return number
+local function settleOf(item)
+	return (item.window and 0 or Settings.blockHold / 1000) + item.ping
+end
+
+---Put a swing on the window policy once its animation's hit time is known: block goes up shortly before the hit and
+---comes down shortly after it, instead of staying up for the whole swing.
+---@param item table
+---@param now number
+local function windowApply(item, now)
+	if Settings.blockPolicy ~= "Window" or item.window or not item.animId or not item.swingStart then
+		return
+	end
+
+	local hit = HIT_TIMES[item.animId]
+	if not hit then
+		return
+	end
+
+	item.window = hit
+	item.hitAt = item.swingStart + hit
+	item.pressAt = item.hitAt - Settings.windowLead / 1000 - item.ping
+	item.endsAt = math.min(item.endsAt, item.hitAt + Settings.windowTail / 1000)
+
+	-- A hold that was started before the animation was known is cut down to the window.
+	if item.holding then
+		Block.hold(item, math.max(item.endsAt + settleOf(item) - now, 0.02), now)
+	end
 end
 
 ---Judge one swing: block it if it is a threat, and say whether it is over.
@@ -2127,7 +2240,7 @@ local function blockJudge(item, now, myPos)
 		return true
 	end
 
-	local settle = Settings.blockHold / 1000 + item.ping
+	local settle = settleOf(item)
 
 	-- The game's own marker ends the swing when it goes, once it has been seen, and never sooner than a minimum hold.
 	local marker = item.marker or record.m1ing
@@ -2155,8 +2268,8 @@ local function blockJudge(item, now, myPos)
 			return true
 		end
 
-		-- A marker lasts as long as the swing does, so its hold is renewed for as long as it is there.
-		if item.marker and not item.gone then
+		-- A marker lasts as long as the swing does, so its hold is renewed for as long as it is there (a window has its own end).
+		if item.marker and not item.gone and not item.window then
 			Block.hold(item, MARKER_RENEW + item.ping, now)
 		end
 
@@ -2170,7 +2283,7 @@ local function blockJudge(item, now, myPos)
 	local aimed = inRange and swingAimed(record, toMe, distance)
 	local ready = aimed and answerable(record)
 	local focused = not (isrbxactive and not isrbxactive())
-	if aimed and ready and focused then
+	if aimed and ready and focused and (not item.pressAt or now >= item.pressAt) then
 		item.holding = true
 		item.holdAt = now
 		AutoBlock.count += 1
@@ -2179,7 +2292,7 @@ local function blockJudge(item, now, myPos)
 			Crust.blockStat.Text = string.format("%d blocked  |  last: %s", AutoBlock.count, record.model.Name)
 		end
 
-		if item.marker and not item.gone then
+		if item.marker and not item.gone and not item.window then
 			Block.hold(item, MARKER_RENEW + item.ping, now)
 		else
 			Block.hold(item, math.max(item.endsAt + settle - now, settle), now)
@@ -2203,6 +2316,9 @@ local function blockAdd(record, track, marker)
 		local speed = track.Speed > 0 and track.Speed or 1
 		local length = track.Length > 0 and track.Length or FALLBACK
 		item.endsAt = now - track.TimePosition / speed + length / speed
+		item.animId = animationNumber(track)
+		item.swingStart = now - track.TimePosition / speed
+		windowApply(item, now)
 	else
 		item.endsAt = now + MARKER_MAX
 	end
@@ -2267,6 +2383,9 @@ function AutoBlock.onTrack(record, track, id)
 			local length = track.Length > 0 and track.Length or FALLBACK
 			item.track = track
 			item.endsAt = os.clock() - track.TimePosition / speed + length / speed
+			item.animId = animationNumber(track)
+			item.swingStart = os.clock() - track.TimePosition / speed
+			windowApply(item, os.clock())
 			Recorder.log("ATTACH", { id = item.id, a = animationNumber(track), tp = roundTo(track.TimePosition, 3) })
 			return
 		end
@@ -2377,12 +2496,8 @@ local function sendM1(hold)
 	M1.nextAt = now + math.max(M1_GAP, hold + 0.02)
 
 	local blocking = userInputService:IsKeyDown(BLOCK_KEY)
-	if blocking or userInputService.TouchEnabled or Block.holding then
-		-- Our own block is dropped for the swing and comes back on its own while a hold is still on.
-		Block.holding = false
-		Block.pausedUntil = now + hold + 0.06
-		send(RELEASE)
-	end
+	-- Our own block is dropped for the swing and comes back on its own while a hold is still on.
+	Block.pause(hold + 0.06, now, blocking or userInputService.TouchEnabled)
 
 	send({ Goal = "LeftClick", Mobile = true })
 	task.delay(hold, function()
@@ -2944,10 +3059,39 @@ local function legacyAnswer(now, root, myPos)
 	Consec.judge(now, root)
 end
 
----Hand an animation an enemy is playing to every feature that wants it.
+---How far from us an enemy must be for the features that are not part of the M1 block to read it, or nothing when none
+---of them is on.
+---@return number?
+local function legacyReach()
+	local reach
+	if Settings.shoveM1 then
+		reach = SHOVE_RANGE
+	end
+
+	if Settings.consecBlock then
+		reach = math.max(reach or 0, CONSEC_RANGE)
+	end
+
+	if sideOn() then
+		if Settings.sideClose then
+			reach = math.max(reach or 0, Settings.sideCloseRange)
+		end
+
+		if Settings.sideFar then
+			reach = math.max(reach or 0, Settings.sideFarRange)
+		end
+	end
+
+	return reach and reach + SLACK
+end
+
+---Hand an animation an enemy is playing to the features that want it. An event is handed to both sides; a sweep hands
+---it only to the side whose reach the enemy is inside.
 ---@param record table
 ---@param track AnimationTrack
-local function dispatchTrack(record, track)
+---@param toBlock boolean? false to leave it from the M1 block
+---@param toLegacy boolean? false to leave it from the other features
+local function dispatchTrack(record, track, toBlock, toLegacy)
 	if not track.IsPlaying then
 		return
 	end
@@ -2957,63 +3101,65 @@ local function dispatchTrack(record, track)
 		return
 	end
 
-	AutoBlock.onTrack(record, track, id)
+	if toBlock ~= false then
+		AutoBlock.onTrack(record, track, id)
+	end
 
-	if Settings.shoveM1 or sideOn() or Settings.consecBlock then
+	if toLegacy ~= false and (Settings.shoveM1 or sideOn() or Settings.consecBlock) then
 		guard("legacy", legacyOnTrack, record, track, id)
 	end
 end
 
----Read every enemy near enough once, and find the swings, shoves and strings nothing announced.
+---Read every enemy near enough once, and find the swings, shoves and strings nothing announced. The M1 block reads the
+---enemies inside its own reach, and the other features the ones inside theirs, so one feature's range never widens the
+---other's sweep.
 ---@param now number
 ---@param myPos Vector3
 local function scan(now, myPos)
 	local wantBlock, wantShove = active(), Settings.shoveM1
 	local wantSide = sideOn()
-	if not (wantBlock or wantShove or wantSide or Settings.consecBlock) then
+	local legacy = legacyReach()
+	if not (wantBlock or legacy) then
 		return
 	end
 
 	Enemies.sync(now)
 
-	local reach = math.max(Settings.blockRange, SHOVE_RANGE, CONSEC_RANGE) + SLACK
-	if Settings.sideClose then
-		reach = math.max(reach, Settings.sideCloseRange + SLACK)
-	end
-
-	if Settings.sideFar then
-		reach = math.max(reach, Settings.sideFarRange + SLACK)
-	end
-
+	-- The look-ahead may count an enemy that is further out now, so the block's sweep reaches as far as it could.
+	local blockReach = wantBlock and (Settings.blockRange + SLACK + Settings.blockPredict / 1000 * 60) or nil
 	for _, record in pairs(Enemies.byModel) do
-		if record.ready and record.alive and record.root.Parent and isNear(record, myPos, reach) then
-			Recorder.source = "sweep"
-			Recorder.frames.swept += 1
-			for _, track in ipairs(record.source:GetPlayingAnimationTracks()) do
-				dispatchTrack(record, track)
-			end
-
-			Recorder.source = "event"
-
-			if wantBlock then
-				local marker = record.model:FindFirstChild("M1ing")
-				record.m1ing = marker
-				if marker then
-					AutoBlock.onMarker(record, marker)
+		if record.ready and record.alive and record.root.Parent then
+			local nearBlock = blockReach ~= nil and isNear(record, myPos, blockReach)
+			local nearLegacy = legacy ~= nil and isNear(record, myPos, legacy)
+			if nearBlock or nearLegacy then
+				Recorder.source = "sweep"
+				Recorder.frames.swept += 1
+				for _, track in ipairs(record.source:GetPlayingAnimationTracks()) do
+					dispatchTrack(record, track, nearBlock, nearLegacy)
 				end
-			end
 
-			if wantShove then
-				local marker = record.model:FindFirstChild("Shove", true)
-				if marker then
-					guard("legacy", Shove.onMarker, record, marker)
+				Recorder.source = "event"
+
+				if nearBlock then
+					local marker = record.model:FindFirstChild("M1ing")
+					record.m1ing = marker
+					if marker then
+						AutoBlock.onMarker(record, marker)
+					end
 				end
-			end
 
-			if wantSide then
-				local marker = record.model:FindFirstChild(SIDE_MARKER)
-				if marker then
-					guard("legacy", SideDash.onMarker, record, marker)
+				if nearLegacy and wantShove then
+					local marker = record.model:FindFirstChild("Shove", true)
+					if marker then
+						guard("legacy", Shove.onMarker, record, marker)
+					end
+				end
+
+				if nearLegacy and wantSide then
+					local marker = record.model:FindFirstChild(SIDE_MARKER)
+					if marker then
+						guard("legacy", SideDash.onMarker, record, marker)
+					end
 				end
 			end
 		end
