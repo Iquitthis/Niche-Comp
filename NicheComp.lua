@@ -18,7 +18,7 @@ local runService = game:GetService("RunService")
 local statsService = game:GetService("Stats")
 
 -- Constants.
-local VERSION = "1.5"
+local VERSION = "1.6"
 local FOLDER = "Crust"
 local CONFIG_PATH = "Crust/config.json"
 local PANIC_KEY = Enum.KeyCode.End
@@ -71,6 +71,11 @@ local DEFAULTS = {
 	consecBlock = false,
 	consecLead = 50,
 	consecKey = "None",
+	frontDash = false,
+	frontKey = "None",
+	frontRange = 25,
+	frontHold = 0,
+	frontM1 = true,
 	showWatermark = true,
 	menuKey = "RightShift",
 	uiScale = 100,
@@ -89,6 +94,8 @@ local RANGES = {
 	sideFarRange = { 0, 60 },
 	sideFarDelay = { 0, 300 },
 	consecLead = { 0, 200 },
+	frontRange = { 5, 40 },
+	frontHold = { 0, 300 },
 	uiScale = { 70, 130 },
 }
 
@@ -1143,6 +1150,15 @@ function Gui.build()
 	Gui.slider(consec, "Unblock lead", "consecLead", " ms")
 	Gui.note(consec, "Blocks a string of punches from the first frame it is aimed at you, and lets go a moment before it ends so your next M1 is free.")
 
+	local front = Gui.card(right, "Front Dash Block")
+	Gui.toggle(front, "Enabled", "frontDash")
+	Gui.keybind(front, "Key", "frontKey")
+	Gui.slider(front, "Range", "frontRange", " studs")
+	Gui.slider(front, "Hold time", "frontHold", " ms", "Inf")
+	Gui.toggle(front, "M1 on end", "frontM1")
+	Crust.frontStat = Gui.note(front, "none yet")
+	Gui.note(front, "Blocks the frame an enemy dashes straight at you. Hold time Inf keeps block up for as long as the dash lasts, then lets go; a number lets go after that many ms. M1 on end sends an M1 the moment block is let go, when the enemy is close.")
+
 	-- Visuals.
 	local visualsLeft = Gui.addPage("Visuals", 2)
 	local overlay = Gui.card(visualsLeft, "Overlay")
@@ -1364,6 +1380,7 @@ local M1 = { nextAt = 0 }
 local Shove = { list = {}, again = {}, count = 0 }
 local SideDash = { list = {}, count = 0 }
 local Consec = { list = {}, count = 0 }
+local FrontDash = { list = {}, count = 0 }
 local AutoBlock = { list = {}, count = 0 }
 local Enemies = { byModel = {}, syncAt = 0 }
 local pingAt, pingValue = -1, 0
@@ -3021,6 +3038,217 @@ function Consec.reset()
 	table.clear(Consec.list)
 end
 
+-- Front Dash Block. An enemy that dashes straight at us is blocked from the first frame it is seen. A dash is told by
+-- how it moves, so no animation id is needed: it is fast, it heads for us and it moves the way it faces (a side dash
+-- moves across us, a back dash away). Its animation is told as well when the track is named like one. Hold time Inf keeps
+-- block up until the dash has slowed down; a number lets go after that long. M1 on end sends an M1 the frame block goes.
+local FRONT_SPEED = 35
+local FRONT_END_SPEED = 20
+local FRONT_CLOSING = 0.75
+local FRONT_FACING = 0.6
+local FRONT_MIN = 0.12
+local FRONT_MAX = 1.2
+local FRONT_RENEW = 0.12
+local FRONT_COOLDOWN = 0.6
+local FRONT_M1_RANGE = 10
+local FRONT_M1_WINDOW = 0.2
+local FRONT_M1_HOLD = 0.04
+local FRONT_IDS = {}
+
+---How an enemy moves across the ground right now: its speed, how much of it is toward us, how much of it is the way it
+---faces, and how far away it is.
+---@param record table
+---@param myPos Vector3
+---@return number speed, number closing, number facing, number distance
+local function frontMotion(record, myPos)
+	local distance, toMe = flatOffset(record, myPos)
+	local velocity = record.root.AssemblyLinearVelocity * FLAT
+	local speed = velocity.Magnitude
+	if distance < 0.01 or speed < 0.01 then
+		return 0, 0, 0, distance
+	end
+
+	local direction = velocity.Unit
+	local look = record.root.CFrame.LookVector * FLAT
+	local facing = look.Magnitude > 0.01 and direction:Dot(look.Unit) or 0
+	return speed, direction:Dot(toMe.Unit), facing, distance
+end
+
+---Whether a dash of this enemy is already followed.
+---@param record table
+---@return boolean
+local function frontFollowed(record)
+	for _, item in ipairs(FrontDash.list) do
+		if item.record == record then
+			return true
+		end
+	end
+
+	return false
+end
+
+---Follow a dash from this frame: block goes up now, and stays up for the hold time or for as long as the dash lasts.
+---@param record table
+---@param source string
+---@param now number
+---@param speed number
+---@param distance number
+local function frontStart(record, source, now, speed, distance)
+	local item = { record = record, startedAt = now, ping = pingLead(now) }
+	if Settings.frontHold > 0 then
+		item.holdFor = Settings.frontHold / 1000
+		Block.hold(item, item.holdFor, now)
+	else
+		Block.hold(item, FRONT_RENEW + item.ping, now)
+	end
+
+	table.insert(FrontDash.list, item)
+	FrontDash.count += 1
+
+	if Crust.frontStat then
+		Crust.frontStat.Text = string.format("%d blocked  |  last: %s", FrontDash.count, record.model.Name)
+	end
+
+	if Settings.recorder then
+		-- The animations the dasher is playing, so the dash animation can be learned from the log.
+		local ids = {}
+		pcall(function()
+			for _, track in ipairs(record.source:GetPlayingAnimationTracks()) do
+				table.insert(ids, animationNumber(track))
+			end
+		end)
+
+		Recorder.log("FRONT", { e = record.model.Name, src = source, spd = roundTo(speed, 1), d = roundTo(distance, 1), ids = ids })
+	end
+end
+
+---Send the M1 that ends a dash, when the enemy is close and nothing stops it.
+---@param item table
+---@param now number
+---@param myPos Vector3
+---@return boolean sent
+local function frontM1(item, now, myPos)
+	local record = item.record
+	if not Settings.frontM1 or not record.alive or not record.root.Parent or not answerable(record) or not canM1(record) then
+		return false
+	end
+
+	if flatOffset(record, myPos) > FRONT_M1_RANGE or (isrbxactive and not isrbxactive()) then
+		return false
+	end
+
+	return sendM1(FRONT_M1_HOLD)
+end
+
+---The hold is over: let go of block, and M1 on the same frame when that is wanted.
+---@param item table
+---@param now number
+---@param myPos Vector3
+local function frontEnd(item, now, myPos)
+	Block.cut(item, now)
+	item.record.frontAt = now
+	item.ended = true
+	item.m1Until = now + FRONT_M1_WINDOW
+
+	if not Settings.frontM1 or frontM1(item, now, myPos) then
+		item.m1Until = now - 1
+	end
+end
+
+---Follow the dashes being blocked, and find new ones.
+---@param now number
+---@param myPos Vector3
+function FrontDash.judge(now, myPos)
+	for index = #FrontDash.list, 1, -1 do
+		local item = FrontDash.list[index]
+		local record = item.record
+		local done = false
+
+		if item.ended then
+			-- An M1 that could not go out on the frame block did (the gap after our last M1) is tried for a moment.
+			done = now > item.m1Until or frontM1(item, now, myPos)
+		elseif not record.alive or not record.root.Parent or selfDown() or swingCancelled(record) then
+			Block.cut(item, now)
+			done = true
+		else
+			local age = now - item.startedAt
+			if item.holdFor then
+				if age >= item.holdFor then
+					frontEnd(item, now, myPos)
+				end
+			else
+				local speed, closing = frontMotion(record, myPos)
+				if speed >= FRONT_END_SPEED and closing > 0 then
+					item.movingAt = now
+				end
+
+				if age >= FRONT_MAX or (age >= FRONT_MIN and now - (item.movingAt or item.startedAt) > 0.05) then
+					frontEnd(item, now, myPos)
+				else
+					Block.hold(item, FRONT_RENEW + item.ping, now)
+				end
+			end
+		end
+
+		if done then
+			table.remove(FrontDash.list, index)
+		end
+	end
+
+	if isrbxactive and not isrbxactive() then
+		return
+	end
+
+	for _, record in pairs(Enemies.byModel) do
+		if record.ready and record.alive and record.root.Parent and (not record.frontAt or now - record.frontAt >= FRONT_COOLDOWN)
+			and isNear(record, myPos, Settings.frontRange) and not frontFollowed(record) then
+			local speed, closing, facing, distance = frontMotion(record, myPos)
+			if speed >= FRONT_SPEED and closing >= FRONT_CLOSING and facing >= FRONT_FACING and distance <= Settings.frontRange
+				and answerable(record) and not swingCancelled(record) then
+				frontStart(record, "motion", now, speed, distance)
+			end
+		end
+	end
+end
+
+---An enemy played an animation. A dash animation that is named like a front dash starts the block at once.
+---@param record table
+---@param track AnimationTrack
+---@param id string
+function FrontDash.onTrack(record, track, id)
+	if not Settings.frontDash or not record.ready or not record.alive or record.frontDone[track] then
+		return
+	end
+
+	local name = string.lower(track.Name)
+	local named = name:find("dash", 1, true) ~= nil and (name:find("front", 1, true) ~= nil or name:find("forward", 1, true) ~= nil)
+	if not (named or FRONT_IDS[tonumber(id) or 0]) then
+		return
+	end
+
+	forgetTrack(record.frontDone, track)
+
+	local now = os.clock()
+	local root = getRoot()
+	if not root or frontFollowed(record) or (record.frontAt and now - record.frontAt < FRONT_COOLDOWN) or not answerable(record) then
+		return
+	end
+
+	local distance = flatOffset(record, root.Position)
+	if distance <= Settings.frontRange and not (isrbxactive and not isrbxactive()) then
+		frontStart(record, "animation", now, record.root.AssemblyLinearVelocity.Magnitude, distance)
+	end
+end
+
+---Let go of every dash being followed.
+function FrontDash.reset()
+	for _, item in ipairs(FrontDash.list) do
+		Block.cut(item, os.clock())
+	end
+
+	table.clear(FrontDash.list)
+end
+
 ---Hand one track to the features that are not part of the M1 block. An error in them stays in them.
 ---@param record table
 ---@param track AnimationTrack
@@ -3029,6 +3257,7 @@ local function legacyOnTrack(record, track, id)
 	Shove.onTrack(record, track, id)
 	SideDash.onTrack(record, track, id)
 	Consec.onTrack(record, track, id)
+	FrontDash.onTrack(record, track, id)
 end
 
 ---Drop what Shove and Side Dash were about to do when they are switched off.
@@ -3039,6 +3268,10 @@ local function legacyReset()
 
 	if not sideOn() and #SideDash.list > 0 then
 		SideDash.reset()
+	end
+
+	if not Settings.frontDash and #FrontDash.list > 0 then
+		FrontDash.reset()
 	end
 end
 
@@ -3057,6 +3290,10 @@ local function legacyAnswer(now, root, myPos)
 	end
 
 	Consec.judge(now, root)
+
+	if Settings.frontDash then
+		FrontDash.judge(now, myPos)
+	end
 end
 
 ---How far from us an enemy must be for the features that are not part of the M1 block to read it, or nothing when none
@@ -3070,6 +3307,10 @@ local function legacyReach()
 
 	if Settings.consecBlock then
 		reach = math.max(reach or 0, CONSEC_RANGE)
+	end
+
+	if Settings.frontDash then
+		reach = math.max(reach or 0, Settings.frontRange)
 	end
 
 	if sideOn() then
@@ -3105,7 +3346,7 @@ local function dispatchTrack(record, track, toBlock, toLegacy)
 		AutoBlock.onTrack(record, track, id)
 	end
 
-	if toLegacy ~= false and (Settings.shoveM1 or sideOn() or Settings.consecBlock) then
+	if toLegacy ~= false and (Settings.shoveM1 or sideOn() or Settings.consecBlock or Settings.frontDash) then
 		guard("legacy", legacyOnTrack, record, track, id)
 	end
 end
@@ -3201,7 +3442,7 @@ function Enemies.add(model)
 		return
 	end
 
-	local record = { model = model, alive = true, ready = false, connections = {}, listened = {}, blockDone = setmetatable({}, { __mode = "k" }), blockStart = setmetatable({}, { __mode = "k" }), shoveDone = setmetatable({}, { __mode = "k" }), sideDone = setmetatable({}, { __mode = "k" }), consecDone = setmetatable({}, { __mode = "k" }) }
+	local record = { model = model, alive = true, ready = false, connections = {}, listened = {}, blockDone = setmetatable({}, { __mode = "k" }), blockStart = setmetatable({}, { __mode = "k" }), shoveDone = setmetatable({}, { __mode = "k" }), sideDone = setmetatable({}, { __mode = "k" }), consecDone = setmetatable({}, { __mode = "k" }), frontDone = setmetatable({}, { __mode = "k" }) }
 	Enemies.byModel[model] = record
 
 	task.spawn(function()
@@ -3348,6 +3589,7 @@ local function startCombat()
 		Shove.reset()
 		SideDash.reset()
 		Consec.reset()
+		FrontDash.reset()
 		Block.reset(false)
 	end)
 
@@ -3362,6 +3604,7 @@ local function stopCombat()
 	Shove.reset()
 	SideDash.reset()
 	Consec.reset()
+	FrontDash.reset()
 	Block.reset(true)
 
 	for model in pairs(Enemies.byModel) do
@@ -3394,6 +3637,9 @@ local function onInputBegan(input, processed)
 	elseif Settings.shoveKey ~= "None" and input.KeyCode.Name == Settings.shoveKey then
 		Gui.set("shoveM1", not Settings.shoveM1)
 		Gui.toast("Shove M1 " .. (Settings.shoveM1 and "on" or "off"))
+	elseif Settings.frontKey ~= "None" and input.KeyCode.Name == Settings.frontKey then
+		Gui.set("frontDash", not Settings.frontDash)
+		Gui.toast("Front Dash Block " .. (Settings.frontDash and "on" or "off"))
 	elseif Settings.consecKey ~= "None" and input.KeyCode.Name == Settings.consecKey then
 		Gui.set("consecBlock", not Settings.consecBlock)
 		Gui.toast("Consecutive Block " .. (Settings.consecBlock and "on" or "off"))
