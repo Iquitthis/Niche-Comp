@@ -14,9 +14,11 @@ local userInputService = game:GetService("UserInputService")
 local tweenService = game:GetService("TweenService")
 local httpService = game:GetService("HttpService")
 local coreGui = game:GetService("CoreGui")
+local runService = game:GetService("RunService")
+local statsService = game:GetService("Stats")
 
 -- Constants.
-local VERSION = "1.0"
+local VERSION = "1.3"
 local FOLDER = "Crust"
 local CONFIG_PATH = "Crust/config.json"
 local PANIC_KEY = Enum.KeyCode.End
@@ -49,11 +51,17 @@ local DEFAULTS = {
 	blockKey = "None",
 	blockRange = 12,
 	blockHold = 40,
-	dashPredict = true,
-	predictRange = 28,
 	shoveM1 = false,
 	shoveFace = true,
 	shoveDelay = 0,
+	sideClose = false,
+	sideCloseRange = 20,
+	sideCloseDelay = 0,
+	sideFar = false,
+	sideFarRange = 40,
+	sideFarDelay = 0,
+	sideFace = true,
+	sideKey = "None",
 	consecBlock = false,
 	consecLead = 50,
 	showWatermark = true,
@@ -65,8 +73,11 @@ local DEFAULTS = {
 local RANGES = {
 	blockRange = { 5, 30 },
 	blockHold = { 0, 150 },
-	predictRange = { 8, 40 },
 	shoveDelay = { 0, 150 },
+	sideCloseRange = { 0, 40 },
+	sideCloseDelay = { 0, 300 },
+	sideFarRange = { 0, 60 },
+	sideFarDelay = { 0, 300 },
 	consecLead = { 0, 200 },
 	uiScale = { 70, 130 },
 }
@@ -83,7 +94,7 @@ local PAGE_NOTES = {
 }
 
 -- Module tables.
-local Crust = { dead = false }
+local Crust = { dead = false, held = false, sideEnabled = true, warnedAt = {} }
 local Maid = {}
 Maid.__index = Maid
 local Config = {}
@@ -534,7 +545,7 @@ end
 ---@param title string
 ---@param key string
 ---@param suffix string
-function Gui.slider(card, title, key, suffix)
+function Gui.slider(card, title, key, suffix, zero)
 	local range = RANGES[key]
 	local row = Gui.row(card, 62)
 	label(row, { Position = UDim2.fromOffset(18, 10), Size = UDim2.new(1, -120, 0, 20), Text = title })
@@ -582,7 +593,7 @@ function Gui.slider(card, title, key, suffix)
 		local alpha = (Settings[key] - range[1]) / (range[2] - range[1])
 		fill.Size = UDim2.fromScale(alpha, 1)
 		knob.Position = UDim2.fromScale(alpha, 0.5)
-		value.Text = Settings[key] .. suffix
+		value.Text = (zero and Settings[key] == range[1]) and zero or (Settings[key] .. suffix)
 	end
 
 	Gui.bind(key, refresh)
@@ -742,7 +753,7 @@ end
 function Gui.note(card, text)
 	local row = create("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = #card:GetChildren() }, card)
 	create("UIPadding", { PaddingLeft = UDim.new(0, 18), PaddingRight = UDim.new(0, 18), PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 6) }, row)
-	label(row, {
+	return label(row, {
 		Size = UDim2.new(1, 0, 0, 0),
 		AutomaticSize = Enum.AutomaticSize.Y,
 		Text = text,
@@ -1081,19 +1092,32 @@ function Gui.build()
 	Gui.keybind(block, "Key", "blockKey")
 	Gui.slider(block, "Block range", "blockRange", " studs")
 	Gui.slider(block, "Hold after swing", "blockHold", " ms")
-
-	local predict = Gui.card(left, "Dash Predict")
-	Gui.toggle(predict, "Enabled", "dashPredict")
-	Gui.slider(predict, "Predict range", "predictRange", " studs")
+	Crust.blockStat = Gui.note(block, "0 blocked")
+	Gui.note(block, "Blocks M1 swings and M1 uppercuts the frame they start, only when they can hit you. Hold: how long block stays up after a swing.")
 
 	local shove = Gui.card(right, "Shove M1")
 	Gui.toggle(shove, "Enabled", "shoveM1")
 	Gui.toggle(shove, "Face enemy", "shoveFace")
 	Gui.slider(shove, "Delay", "shoveDelay", " ms")
+	Crust.shoveStat = Gui.note(shove, "none yet")
+	Gui.note(shove, "Cuts off an enemy shove with an M1 the frame it is seen, through your own block, once it is near and facing you.")
+
+	local side = Gui.card(right, "Side Dash M1")
+	Gui.keybind(side, "Key", "sideKey")
+	Gui.toggle(side, "Close mode", "sideClose")
+	Gui.slider(side, "Close range", "sideCloseRange", " studs")
+	Gui.slider(side, "Close delay", "sideCloseDelay", " ms", "Instant")
+	Gui.toggle(side, "Far mode", "sideFar")
+	Gui.slider(side, "Far range", "sideFarRange", " studs")
+	Gui.slider(side, "Far delay", "sideFarDelay", " ms", "Instant")
+	Gui.toggle(side, "Face enemy", "sideFace")
+	Crust.sideStat = Gui.note(side, "none yet")
+	Gui.note(side, "M1s the frame an enemy side dash starts, so the M1 catches them on the way in. Each mode covers dashes inside its range; close wins when both do. The key switches the whole feature on and off, and it only works while a mode is on.")
 
 	local consec = Gui.card(right, "Consecutive Block")
 	Gui.toggle(consec, "Enabled", "consecBlock")
 	Gui.slider(consec, "Unblock lead", "consecLead", " ms")
+	Gui.note(consec, "Blocks a string of punches from the first frame it is aimed at you, and lets go a moment before it ends so your next M1 is free.")
 
 	-- Visuals.
 	local visualsLeft = Gui.addPage("Visuals", 2)
@@ -1158,6 +1182,1436 @@ function Gui.build()
 	Gui.setOpen(true)
 end
 
+-- Combat.
+
+local BLOCK_KEY = Enum.KeyCode.F
+local PRESS = { Goal = "KeyPress", Key = BLOCK_KEY }
+local RELEASE = { Goal = "KeyRelease", Key = BLOCK_KEY }
+
+-- Animations of plain M1 swings and of the M1 uppercut (the Uppercut move is not among them), animations that are
+-- something else.
+local UPPERCUT_IDS = {
+	[10503381238] = true,
+	[13379003796] = true,
+}
+local M1_IDS = {
+	[10469493270] = true,
+	[10469630950] = true,
+	[10469639222] = true,
+	[10469643643] = true,
+	[13532562418] = true,
+	[13532600125] = true,
+	[13532604085] = true,
+	[13294471966] = true,
+	[13491635433] = true,
+	[13296577783] = true,
+	[13295919399] = true,
+	[13295936866] = true,
+	[13370310513] = true,
+	[13390230973] = true,
+	[13378751717] = true,
+	[13378708199] = true,
+	[14004222985] = true,
+	[13997092940] = true,
+	[14001963401] = true,
+	[14136436157] = true,
+	[15259161390] = true,
+	[15240216931] = true,
+	[15240176873] = true,
+	[15162694192] = true,
+	[16515503507] = true,
+	[16515520431] = true,
+	[16515448089] = true,
+	[16552234590] = true,
+	[17889458563] = true,
+	[17889461810] = true,
+	[17889471098] = true,
+	[17889290569] = true,
+	[123005629431309] = true,
+	[100059874351664] = true,
+	[104895379416342] = true,
+}
+local OTHER_IDS = {
+	[10471336737] = true,
+	[10466974800] = true,
+}
+
+-- Auto block tuning: how often the folder is matched against the fighters listened to, how far past the range fighters
+-- are still watched, the aim cone (widened by how much of the view our body fills, never past the maximum) and how wide
+-- it is up close, how far past the range a held block lasts, how long a track may stop before its end and still count as
+-- cut short, how long a marker's hold is renewed for and the longest a marker swing is followed, how long a swing lasts
+-- when its track does not say, and the most the ping adds to a hold.
+local FLAT = Vector3.new(1, 0, 1)
+local SYNC = 1
+local SLACK = 10
+local AIM = math.rad(70)
+local AIM_MAX = math.rad(115)
+local AIM_CLOSE = math.rad(110)
+local HITBOX = 2.5
+local CLOSE = 5
+local RELEASE_PAST = 8
+local CUT_SLACK = 0.04
+local MARKER_RENEW = 0.12
+local MARKER_MAX = 1
+local FALLBACK = 0.5
+local PING_MAX = 0.1
+local MIN_HOLD = 0.1
+
+-- Shove M1: the shove animation, how much the enemy must face us (the cosine of the angle) and how near it may be to
+-- not need to, how long before the same enemy is answered again, how long a shove stays worth answering (a late M1 is
+-- only a wasted swing), how far ahead an enemy is judged, how long the click is held, and how long a turn toward the
+-- shover is kept. M1: the gap between two M1s and how long block waits to come back after an M1. Consecutive Block:
+-- the string's animation, how far away it is blocked, and how long a string lasts when its track does not say.
+local SHOVE_ID = 10471336737
+local SHOVE_AIM = -0.5
+local SHOVE_FACE_HOLD = 0.3
+local SHOVE_REPEAT = 0.14
+local SHOVE_RANGE = 8
+local SHOVE_CLOSE = 4
+local SHOVE_COOLDOWN = 0.5
+local SHOVE_LIFE = 0.5
+local SHOVE_LOOKAHEAD = 0.1
+local SHOVE_HOLD = 0.04
+-- Side Dash M1: the side dash animations, how far the M1 may be answered with no aim test, how much the dasher must face
+-- us (the cosine of the angle), how long before the same dasher is answered again, how long a dash stays worth
+-- answering (longer than the longest delay), and how long the click is held.
+local SIDE_IDS = { [10480793962] = true, [10480796021] = true }
+local SIDE_MARKER = "SideDash"
+local SIDE_CLOSE = 4
+local SIDE_AIM = 0
+local SIDE_COOLDOWN = 0.7
+local SIDE_LIFE = 0.6
+local SIDE_HOLD = 0.04
+local M1_GAP = 0.12
+local M1_RESUME = 0.26
+local CONSEC_ID = 10466974800
+local CONSEC_RANGE = 8.382
+local CONSEC_FALLBACK = 1
+local FACE_BIND = "CrustFace"
+
+---Extract the numeric asset id out of an animation track.
+---@param track AnimationTrack
+---@return string?
+local function getAnimationId(track)
+	local animation = track.Animation
+	if not animation then
+		return nil
+	end
+
+	return animation.AnimationId:match("%d+")
+end
+
+---Build a set out of a list of names.
+---@param names table
+---@return table
+local function setOf(names)
+	local set = {}
+	for _, name in ipairs(names) do
+		set[name] = true
+	end
+
+	return set
+end
+
+-- What the game puts into a character while it does something. Nothing is answered while we are in one of the first
+-- states or the enemy is in one of the second.
+local IGNORE_LOCAL = setOf({ "Counter", "HunterCounter", "DoingEmote", "CancelEmote", "CancelEmote2", "BeingLaunched", "Ragdoll", "Freeze", "BarrageBind" })
+local IGNORE_ENEMY = setOf({ "DoingEmote", "CancelEmote", "CancelEmote2", "BeingLaunched", "Freeze" })
+
+local DOWN_STATES = {
+	[Enum.HumanoidStateType.Ragdoll] = true,
+	[Enum.HumanoidStateType.FallingDown] = true,
+	[Enum.HumanoidStateType.Physics] = true,
+	[Enum.HumanoidStateType.Dead] = true,
+}
+
+-- Block: every swing owns its own hold, and block is down while any hold is. Block that the player holds with the key
+-- is never pressed again or let go of from here.
+local Block = { holding = false, holds = {}, pausedUntil = 0 }
+local M1 = { nextAt = 0 }
+local Shove = { list = {}, again = {}, count = 0 }
+local SideDash = { list = {}, count = 0 }
+local Consec = { list = {}, count = 0 }
+local AutoBlock = { list = {}, count = 0 }
+local Enemies = { byModel = {}, syncAt = 0 }
+local pingAt, pingValue = -1, 0
+
+---Whether Side Dash M1 is running right now: one of its modes is on, and it was not switched off with its key.
+---@return boolean
+local function sideOn()
+	return (Settings.sideClose or Settings.sideFar) and Crust.sideEnabled
+end
+
+---Whether Auto Block is running right now: switched on, and in Hold mode only while its key is down.
+---@return boolean
+local function active()
+	return Settings.autoBlock and (Settings.blockMode ~= "Hold" or Crust.held)
+end
+
+---Run one part of the auto block. A failure is warned about, at most every few seconds per part, and does not stop
+---the rest.
+---@param name string
+---@param callback function
+local function guard(name, callback, ...)
+	local success, message = pcall(callback, ...)
+	if success then
+		return
+	end
+
+	local now = os.clock()
+	if now - (Crust.warnedAt[name] or 0) > 5 then
+		Crust.warnedAt[name] = now
+		warn("[crust] " .. name .. ": " .. tostring(message))
+	end
+end
+
+---Press or release a key through the remote the game listens to, on our own character.
+---@param payload table
+---@return boolean
+local function send(payload)
+	local character = localPlayer.Character
+	local communicate = character and character:FindFirstChild("Communicate")
+	if not communicate then
+		return false
+	end
+
+	communicate:FireServer(payload)
+	return true
+end
+
+---Our own root part.
+---@return BasePart?
+local function getRoot()
+	local character = localPlayer.Character
+	return character and character:FindFirstChild("HumanoidRootPart")
+end
+
+---Whether we are knocked down or dead, and so cannot act.
+---@return boolean
+local function selfDown()
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then
+		return true
+	end
+
+	local success, humanoidState = pcall(humanoid.GetState, humanoid)
+	return success and DOWN_STATES[humanoidState] == true
+end
+
+---Whether a model has a child with one of these names.
+---@param model Instance
+---@param set table
+---@return boolean
+local function hasChild(model, set)
+	for _, child in ipairs(model:GetChildren()) do
+		if set[child.Name] then
+			return true
+		end
+	end
+
+	return false
+end
+
+---Whether we can answer this enemy at all right now: neither of us is in a state that makes it pointless.
+---@param record table
+---@return boolean
+local function answerable(record)
+	local character = localPlayer.Character
+	if not character or selfDown() or hasChild(character, IGNORE_LOCAL) then
+		return false
+	end
+
+	return record.root.Parent ~= nil and record.humanoid.Health > 0 and not hasChild(record.model, IGNORE_ENEMY)
+end
+
+---Press or let go of block to match the holds.
+---@param now number
+function Block.update(now)
+	local wanted = false
+	for owner, deadline in pairs(Block.holds) do
+		if deadline <= now then
+			Block.holds[owner] = nil
+		else
+			wanted = true
+		end
+	end
+
+	if wanted then
+		if not Block.holding and now >= Block.pausedUntil and not userInputService:IsKeyDown(BLOCK_KEY) and not selfDown() then
+			Block.holding = send(PRESS)
+		end
+
+		return
+	end
+
+	if Block.holding then
+		Block.holding = false
+		if not userInputService:IsKeyDown(BLOCK_KEY) then
+			send(RELEASE)
+		end
+	end
+end
+
+---Hold block for this owner from now.
+---@param owner table
+---@param seconds number
+---@param now number
+function Block.hold(owner, seconds, now)
+	Block.holds[owner] = now + seconds
+	Block.update(now)
+end
+
+---Drop one owner's hold.
+---@param owner table
+---@param now number
+function Block.cut(owner, now)
+	if Block.holds[owner] ~= nil then
+		Block.holds[owner] = nil
+		Block.update(now)
+	end
+end
+
+---Forget every hold, and let go of block when asked to.
+---@param release boolean?
+function Block.reset(release)
+	table.clear(Block.holds)
+	local was = Block.holding
+	Block.holding = false
+	if was and release and not userInputService:IsKeyDown(BLOCK_KEY) then
+		send(RELEASE)
+	end
+end
+
+---Whether an animation is an M1 swing or an M1 uppercut.
+---@param id string
+---@return boolean
+local function isM1Animation(id)
+	local number = tonumber(id)
+	return number ~= nil and (M1_IDS[number] == true or UPPERCUT_IDS[number] == true)
+end
+
+---The numeric id of an animation track, or nil.
+---@param track AnimationTrack
+---@return number?
+local function animationNumber(track)
+	local id = getAnimationId(track)
+	return id and tonumber(id) or nil
+end
+
+---Half the round trip, so a hold lasts until the server has seen the swing end.
+---@param now number
+---@return number
+local function pingLead(now)
+	if now - pingAt >= 0.5 then
+		pingAt = now
+		local success, value = pcall(function()
+			return statsService.Network.ServerStatsItem["Data Ping"]:GetValue()
+		end)
+		pingValue = success and type(value) == "number" and math.clamp(value / 2000, 0, PING_MAX) or 0
+	end
+
+	return pingValue
+end
+
+---Whether an enemy is within this many studs across the ground, without making any vectors.
+---@param record table
+---@param myPos Vector3
+---@param reach number
+---@return boolean
+local function isNear(record, myPos, reach)
+	local position = record.root.Position
+	local dx, dz = position.X - myPos.X, position.Z - myPos.Z
+	return dx * dx + dz * dz <= reach * reach
+end
+
+---How far an enemy is across the ground right now, and the ground vector from it to us.
+---@param record table
+---@param myPos Vector3
+---@return number distance, Vector3 toMe
+local function flatOffset(record, myPos)
+	local position = record.root.Position
+	local toMe = Vector3.new(myPos.X - position.X, 0, myPos.Z - position.Z)
+	return toMe.Magnitude, toMe
+end
+
+---Whether a swing is meant for us: the enemy is turned our way. The cone widens with how much of the view our body
+---fills, and is wide open up close.
+---@param record table
+---@param toMe Vector3 the ground vector from the enemy to us
+---@param distance number
+---@return boolean
+local function swingAimed(record, toMe, distance)
+	if distance < 0.01 then
+		return true
+	end
+
+	local look = record.root.CFrame.LookVector * FLAT
+	if look.Magnitude < 0.01 then
+		return true
+	end
+
+	local limit = distance <= CLOSE and AIM_CLOSE or math.min(AIM + math.atan(HITBOX / distance), AIM_MAX)
+	return math.acos(math.clamp(look.Unit:Dot(toMe.Unit), -1, 1)) <= limit
+end
+
+---Drop one swing's hold.
+---@param item table
+local function blockCut(item)
+	Block.cut(item, os.clock())
+end
+
+---Whether a swing was cut short: the enemy was ragdolled, frozen or launched.
+---@param record table
+---@return boolean
+local function swingCancelled(record)
+	local model = record.model
+	return model:FindFirstChild("Ragdoll") ~= nil or model:FindFirstChild("Freeze") ~= nil or model:FindFirstChild("BeingLaunched") ~= nil
+end
+
+---Judge one swing: block it if it is a threat, and say whether it is over.
+---@param item table
+---@param now number
+---@param myPos Vector3
+---@return boolean done
+local function blockJudge(item, now, myPos)
+	local record, track = item.record, item.track
+	if not record.alive or not record.root.Parent or selfDown() then
+		blockCut(item)
+		return true
+	end
+
+	-- A swing that was cut short stops blocking at once, however much of its track was left.
+	if swingCancelled(record) or (track and not track.IsPlaying and now < item.endsAt - CUT_SLACK) then
+		blockCut(item)
+		return true
+	end
+
+	local settle = Settings.blockHold / 1000 + item.ping
+
+	-- The game's own marker ends the swing when it goes, once it has been seen, and never sooner than a minimum hold.
+	local marker = item.marker or record.m1ing
+	if marker and marker.Parent then
+		item.sawMarker = true
+	elseif item.sawMarker and not item.gone and (not item.holdAt or now - item.holdAt >= MIN_HOLD) then
+		item.gone = now
+		item.endsAt = math.min(item.endsAt, now)
+		if item.holding then
+			Block.hold(item, settle, now)
+		end
+	end
+
+	if now >= item.endsAt + settle then
+		blockCut(item)
+		return true
+	end
+
+	local distance, toMe = flatOffset(record, myPos)
+	if item.holding then
+		if distance > item.range + RELEASE_PAST then
+			blockCut(item)
+			return true
+		end
+
+		-- A marker lasts as long as the swing does, so its hold is renewed for as long as it is there.
+		if item.marker and not item.gone then
+			Block.hold(item, MARKER_RENEW + item.ping, now)
+		end
+
+		return false
+	end
+
+	local aimed = distance <= item.range and swingAimed(record, toMe, distance)
+	if aimed and answerable(record) and not (isrbxactive and not isrbxactive()) then
+		item.holding = true
+		item.holdAt = now
+		AutoBlock.count += 1
+
+		if Crust.blockStat then
+			Crust.blockStat.Text = string.format("%d blocked  |  last: %s", AutoBlock.count, record.model.Name)
+		end
+
+		if item.marker and not item.gone then
+			Block.hold(item, MARKER_RENEW + item.ping, now)
+		else
+			Block.hold(item, math.max(item.endsAt + settle - now, settle), now)
+		end
+	end
+
+	return false
+end
+
+---Start following a swing.
+---@param record table
+---@param track AnimationTrack?
+---@param marker Instance?
+local function blockAdd(record, track, marker)
+	local now = os.clock()
+	local item = { record = record, track = track, marker = marker, holding = false, ping = pingLead(now) }
+	item.startedAt = now
+	item.range = Settings.blockRange
+	if track then
+		local speed = track.Speed > 0 and track.Speed or 1
+		local length = track.Length > 0 and track.Length or FALLBACK
+		item.endsAt = now - track.TimePosition / speed + length / speed
+	else
+		item.endsAt = now + MARKER_MAX
+	end
+
+	table.insert(AutoBlock.list, item)
+
+	-- Judged on the spot, so the block goes up on the frame the swing is seen.
+	local root = getRoot()
+	if not root then
+		return
+	end
+
+	if blockJudge(item, now, root.Position) then
+		table.remove(AutoBlock.list, table.find(AutoBlock.list, item))
+	end
+end
+
+---An enemy played an animation: an M1 swing or an M1 uppercut is followed.
+---@param record table
+---@param track AnimationTrack
+---@param id string
+function AutoBlock.onTrack(record, track, id)
+	if not active() or not record.ready or not record.alive or record.blockDone[track] or not track.IsPlaying then
+		return
+	end
+
+	if not isM1Animation(id) then
+		return
+	end
+
+	record.blockDone[track] = true
+	pcall(function()
+		local connection
+		connection = track.Stopped:Connect(function()
+			connection:Disconnect()
+			task.delay(0.3, function()
+				record.blockDone[track] = nil
+			end)
+		end)
+	end)
+
+	-- The marker may have been followed first: the swing is then the same one, now with its real length.
+	for _, item in ipairs(AutoBlock.list) do
+		if item.record == record and item.marker and not item.track and not item.gone then
+			local speed = track.Speed > 0 and track.Speed or 1
+			local length = track.Length > 0 and track.Length or FALLBACK
+			item.track = track
+			item.endsAt = os.clock() - track.TimePosition / speed + length / speed
+			return
+		end
+	end
+
+	blockAdd(record, track, nil)
+end
+
+---The game marked an enemy as in the middle of an M1: followed when nothing else is being followed for it and it is not
+---playing an animation that is known to be something else.
+---@param record table
+---@param marker Instance
+function AutoBlock.onMarker(record, marker)
+	record.m1ing = marker
+	if not active() or not record.ready or not record.alive then
+		return
+	end
+
+	for _, item in ipairs(AutoBlock.list) do
+		if item.record == record and not item.gone then
+			return
+		end
+	end
+
+	-- Read live: the cached list can predate an animation that started after the last scan.
+	local success, tracks = pcall(record.source.GetPlayingAnimationTracks, record.source)
+	for _, track in ipairs(success and tracks or {}) do
+		local number = animationNumber(track)
+		if number and track.IsPlaying and OTHER_IDS[number] then
+			return
+		end
+	end
+
+	blockAdd(record, nil, marker)
+end
+
+---Let go of every swing.
+function AutoBlock.reset()
+	for _, item in ipairs(AutoBlock.list) do
+		blockCut(item)
+	end
+
+	table.clear(AutoBlock.list)
+end
+
+---Judge every swing being followed.
+---@param now number
+---@param root BasePart
+function AutoBlock.judge(now, root)
+	if #AutoBlock.list == 0 then
+		return
+	end
+
+	local myPos = root.Position
+	for index = #AutoBlock.list, 1, -1 do
+		if blockJudge(AutoBlock.list[index], now, myPos) then
+			table.remove(AutoBlock.list, index)
+		end
+	end
+end
+
+---Remember that a track was handled, and forget it a moment after it stops: the game plays the same track object again,
+---so the next time is seen as a new one.
+---@param done table
+---@param track AnimationTrack
+local function forgetTrack(done, track)
+	done[track] = true
+	pcall(function()
+		local connection
+		connection = track.Stopped:Connect(function()
+			connection:Disconnect()
+			task.delay(0.3, function()
+				done[track] = nil
+			end)
+		end)
+	end)
+end
+
+-- Shove M1. An enemy's shove is answered with an M1 that cuts it off. The shove is found from its animation or its
+-- marker, once, and answered as soon as the enemy is inside the zone (or will be by the time the M1 is judged, as a
+-- shove lunges) and facing us, once the delay is up.
+
+local IGNORE_M1 = setOf({ "Counter", "AbsoluteImmortal", "AtomicCounter", "HunterCounter", "UpFrames", "Ragdoll", "ForceField", "CanBringUp" })
+
+---Whether an M1 can land on this enemy.
+---@param record table
+---@return boolean
+local function canM1(record)
+	local character = localPlayer.Character
+	if character and character:FindFirstChild("CanBringUp") then
+		return false
+	end
+
+	return not hasChild(record.model, IGNORE_M1)
+end
+
+---Send an M1. The game ignores one while block is up, so block is let go of first whenever the player may be holding
+---it (the key is down, or this is a touch screen), and picked up again after the swing if the key is still down.
+---@param hold number
+---@return boolean sent False when the gap after the last M1 has not passed, or we cannot act.
+local function sendM1(hold)
+	local now = os.clock()
+	local character = localPlayer.Character
+	if Crust.dead or now < M1.nextAt or not (character and character:FindFirstChild("Communicate")) or selfDown() then
+		return false
+	end
+
+	M1.nextAt = now + math.max(M1_GAP, hold + 0.02)
+
+	local blocking = userInputService:IsKeyDown(BLOCK_KEY)
+	if blocking or userInputService.TouchEnabled or Block.holding then
+		-- Our own block is dropped for the swing and comes back on its own while a hold is still on.
+		Block.holding = false
+		Block.pausedUntil = now + hold + 0.06
+		send(RELEASE)
+	end
+
+	send({ Goal = "LeftClick", Mobile = true })
+	task.delay(hold, function()
+		-- A click that was started is always finished, even if the script is gone by then.
+		send({ Goal = "LeftClickRelease", Mobile = true })
+	end)
+
+	if blocking then
+		task.delay(M1_RESUME, function()
+			if not Crust.dead and userInputService:IsKeyDown(BLOCK_KEY) and not userInputService:GetFocusedTextBox() then
+				send(PRESS)
+			end
+		end)
+	end
+
+	return true
+end
+
+---How far an enemy is across the ground, or a moment from now when that is nearer, and the way to us.
+---@param record table
+---@param myPos Vector3
+---@return number, Vector3
+local function shoveDistance(record, myPos)
+	local toMe = (myPos - record.root.Position) * FLAT
+	local velocity = record.root.AssemblyLinearVelocity * FLAT
+	local ahead = (myPos - (record.root.Position + velocity * SHOVE_LOOKAHEAD)) * FLAT
+	return math.min(toMe.Magnitude, ahead.Magnitude), toMe
+end
+
+---Whether a shove can be answered now: close enough, aimed our way (not asked of an enemy on top of us), and neither of
+---us in a state that makes it pointless.
+---@param record table
+---@param myPos Vector3
+---@return boolean
+local function shoveReady(record, myPos)
+	local distance, toMe = shoveDistance(record, myPos)
+	if distance > SHOVE_RANGE then
+		return false
+	end
+
+	if distance > SHOVE_CLOSE and toMe.Magnitude > 0.01 then
+		local look = record.root.CFrame.LookVector * FLAT
+		if look.Magnitude > 0.01 and look.Unit:Dot(toMe.Unit) < SHOVE_AIM then
+			return false
+		end
+	end
+
+	return answerable(record)
+end
+
+---Point us at the face lock's enemy. Shift lock (and AutoRotate) turn the character toward the camera every frame, so
+---the turn is written again on every step for a short while, the last one after the camera has had its say.
+local function faceApply()
+	local lock = Shove.face
+	if not lock then
+		return
+	end
+
+	local character = localPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if os.clock() > lock.untilAt or not root or not humanoid or not lock.root.Parent then
+		if humanoid then
+			humanoid.AutoRotate = lock.autoRotate
+		end
+
+		Shove.face = nil
+		pcall(runService.UnbindFromRenderStep, runService, FACE_BIND)
+		return
+	end
+
+	humanoid.AutoRotate = false
+	local offset = (lock.root.Position - root.Position) * FLAT
+	if offset.Magnitude > 0.1 then
+		root.CFrame = CFrame.new(root.Position, root.Position + offset.Unit)
+	end
+end
+
+---Turn to the shover for the swing and keep facing it for a moment.
+---@param record table
+---@param enabled boolean? Whether to turn at all; the Shove M1 setting when left out.
+local function shoveTurn(record, enabled)
+	if enabled == nil then
+		enabled = Settings.shoveFace
+	end
+
+	if not enabled then
+		return
+	end
+
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		return
+	end
+
+	local now = os.clock()
+	if Shove.face then
+		Shove.face.root = record.root
+		Shove.face.untilAt = now + SHOVE_FACE_HOLD
+	else
+		Shove.face = { root = record.root, untilAt = now + SHOVE_FACE_HOLD, autoRotate = humanoid.AutoRotate }
+		pcall(runService.BindToRenderStep, runService, FACE_BIND, Enum.RenderPriority.Last.Value, faceApply)
+	end
+
+	faceApply()
+end
+
+---Answer the shoves being followed whose delay is up and whose enemy is in reach: the nearest first, one click at a
+---time.
+---@param now number
+---@param myPos Vector3
+function Shove.answer(now, myPos)
+	for index = #Shove.list, 1, -1 do
+		local item = Shove.list[index]
+		local record, track = item.record, item.track
+		local gone = not record.alive or not record.root.Parent
+		if track and not track.IsPlaying then
+			gone = true
+		elseif not track and not (item.marker and item.marker.Parent) then
+			gone = true
+		elseif now - item.seenAt > SHOVE_LIFE then
+			gone = true
+		elseif record.shoveAt and record.shoveAt >= item.seenAt then
+			-- Another signal already answered this shove.
+			gone = true
+		end
+
+		if gone then
+			table.remove(Shove.list, index)
+		end
+	end
+
+	if #Shove.list == 0 or now < M1.nextAt or (isrbxactive and not isrbxactive()) then
+		return
+	end
+
+	local best, bestDistance
+	for _, item in ipairs(Shove.list) do
+		if now >= item.dueAt and shoveReady(item.record, myPos) and canM1(item.record) then
+			local distance = shoveDistance(item.record, myPos)
+			if not best or distance < bestDistance then
+				best, bestDistance = item, distance
+			end
+		end
+	end
+
+	if not best then
+		return
+	end
+
+	-- The delay counts from the moment the shove is seen, so a shove that only comes into range later is answered as
+	-- soon as it does, with nothing added on top.
+	local record = best.record
+	shoveTurn(record)
+	if not sendM1(SHOVE_HOLD) then
+		return
+	end
+
+	record.shoveAt = now
+	table.insert(Shove.again, { record = record, track = best.track, marker = best.marker, at = now + SHOVE_REPEAT, until_ = best.seenAt + SHOVE_LIFE + 0.3 })
+	if best.track then
+		forgetTrack(record.shoveDone, best.track)
+	end
+
+	if best.marker then
+		record.shoveDone[best.marker] = true
+	end
+
+	table.remove(Shove.list, table.find(Shove.list, best))
+	Shove.count += 1
+
+	if Crust.shoveStat then
+		Crust.shoveStat.Text = string.format("%d answered  |  %d ms", Shove.count, math.floor((os.clock() - best.seenAt) * 1000 + 0.5))
+	end
+end
+
+---A shove that is still going a moment after the M1 went out was not stopped (the click was dropped, or the enemy
+---was not yet hittable): swing once more.
+---@param now number
+---@param myPos Vector3
+function Shove.repeatPass(now, myPos)
+	for index = #Shove.again, 1, -1 do
+		local item = Shove.again[index]
+		local record = item.record
+		local going = (item.track and item.track.IsPlaying) or (item.marker and item.marker.Parent)
+		if not going or not record.alive or not record.root.Parent or now > item.until_ then
+			table.remove(Shove.again, index)
+		elseif now >= item.at and now >= M1.nextAt and shoveReady(record, myPos) and canM1(record) then
+			shoveTurn(record)
+			if sendM1(SHOVE_HOLD) then
+				table.remove(Shove.again, index)
+			end
+		end
+	end
+end
+
+---Answer on this very frame, for a shove whose event has just fired.
+local function shoveNow()
+	local root = getRoot()
+	if root and #Shove.list > 0 then
+		Shove.answer(os.clock(), root.Position)
+	end
+end
+
+---An enemy played an animation. A shove is queued, once, whether or not it is in range yet.
+---@param record table
+---@param track AnimationTrack
+---@param id string
+function Shove.onTrack(record, track, id)
+	if not Settings.shoveM1 or not record.ready or not record.alive or tonumber(id) ~= SHOVE_ID or record.shoveDone[track] then
+		return
+	end
+
+	for _, item in ipairs(Shove.list) do
+		if item.track == track then
+			return
+		end
+	end
+
+	local now = os.clock()
+	if record.shoveAt and now - record.shoveAt < SHOVE_COOLDOWN then
+		forgetTrack(record.shoveDone, track)
+		return
+	end
+
+	local seenAt = now - track.TimePosition
+	table.insert(Shove.list, { record = record, track = track, seenAt = seenAt, dueAt = seenAt + Settings.shoveDelay / 1000 })
+	shoveNow()
+end
+
+---A shove marker is in the enemy: it appeared just now, or it is found there by the scan. It is followed for as long as
+---it is there. If the animation already queued this shove, or this marker was answered, nothing happens.
+---@param record table
+---@param marker Instance
+function Shove.onMarker(record, marker)
+	if not Settings.shoveM1 or not record.ready or not record.alive or record.shoveDone[marker] then
+		return
+	end
+
+	local now = os.clock()
+	if record.shoveAt and now - record.shoveAt < SHOVE_COOLDOWN then
+		record.shoveDone[marker] = true
+		return
+	end
+
+	for _, item in ipairs(Shove.list) do
+		if item.record == record then
+			return
+		end
+	end
+
+	table.insert(Shove.list, { record = record, marker = marker, seenAt = now, dueAt = now + Settings.shoveDelay / 1000 })
+	shoveNow()
+end
+
+---Forget everything a shove was about to do.
+function Shove.reset()
+	table.clear(Shove.list)
+	table.clear(Shove.again)
+	if Shove.face then
+		Shove.face.untilAt = 0
+		faceApply()
+	end
+end
+
+-- Side Dash M1. An enemy's side dash is answered with an M1 on the very frame it is seen, which is when the game lets the
+-- M1 catch it: one that waits for the dash to end misses. The dash is found from its animation or its marker, once, and
+-- answered as soon as the enemy is inside a mode's range (close first, then far), facing us, and that mode's delay is up.
+
+---The delay, in seconds, of the mode that covers a dash this far away, or nothing when neither does.
+---@param distance number
+---@return number?
+local function sideDelay(distance)
+	if Settings.sideClose and distance <= Settings.sideCloseRange then
+		return Settings.sideCloseDelay / 1000
+	end
+
+	if Settings.sideFar and distance <= Settings.sideFarRange then
+		return Settings.sideFarDelay / 1000
+	end
+
+	return nil
+end
+
+---Whether the dasher is turned our way (not asked of one on top of us).
+---@param record table
+---@param toMe Vector3
+---@param distance number
+---@return boolean
+local function sideAimed(record, toMe, distance)
+	if distance <= SIDE_CLOSE or toMe.Magnitude < 0.01 then
+		return true
+	end
+
+	local look = record.root.CFrame.LookVector * FLAT
+	return look.Magnitude < 0.01 or look.Unit:Dot(toMe.Unit) >= SIDE_AIM
+end
+
+---Answer the dashes being followed whose mode covers them and whose delay is up: the nearest first, one click at a time.
+---@param now number
+---@param myPos Vector3
+function SideDash.answer(now, myPos)
+	for index = #SideDash.list, 1, -1 do
+		local item = SideDash.list[index]
+		local record, track = item.record, item.track
+		local gone = not record.alive or not record.root.Parent or now - item.seenAt > SIDE_LIFE
+		if track and not track.IsPlaying then
+			gone = true
+		elseif not track and not (item.marker and item.marker.Parent) then
+			gone = true
+		elseif record.sideAt and record.sideAt >= item.seenAt then
+			-- Another signal already answered this dash.
+			gone = true
+		end
+
+		if gone then
+			table.remove(SideDash.list, index)
+		end
+	end
+
+	if #SideDash.list == 0 or now < M1.nextAt or (isrbxactive and not isrbxactive()) then
+		return
+	end
+
+	local best, bestDistance
+	for _, item in ipairs(SideDash.list) do
+		local record = item.record
+		local distance, toMe = flatOffset(record, myPos)
+		local delay = sideDelay(distance)
+		if delay and now >= item.seenAt + delay and sideAimed(record, toMe, distance) and answerable(record) and canM1(record) then
+			if not best or distance < bestDistance then
+				best, bestDistance = item, distance
+			end
+		end
+	end
+
+	if not best then
+		return
+	end
+
+	local record = best.record
+	shoveTurn(record, Settings.sideFace)
+	if not sendM1(SIDE_HOLD) then
+		return
+	end
+
+	record.sideAt = now
+	table.remove(SideDash.list, table.find(SideDash.list, best))
+	SideDash.count += 1
+
+	if Crust.sideStat then
+		Crust.sideStat.Text = string.format("%d caught  |  %d ms", SideDash.count, math.floor((os.clock() - best.seenAt) * 1000 + 0.5))
+	end
+end
+
+---Answer on this very frame, for a dash whose event has just fired.
+local function sideNow()
+	local root = getRoot()
+	if root and #SideDash.list > 0 then
+		SideDash.answer(os.clock(), root.Position)
+	end
+end
+
+---Queue a dash once, whether or not it is in range yet, and answer it at once if it can be.
+---@param record table
+---@param item table
+local function sideQueue(record, item)
+	for _, queued in ipairs(SideDash.list) do
+		if queued.record == record then
+			return
+		end
+	end
+
+	table.insert(SideDash.list, item)
+	sideNow()
+end
+
+---An enemy played an animation.
+---@param record table
+---@param track AnimationTrack
+---@param id string
+function SideDash.onTrack(record, track, id)
+	if not sideOn() or not record.ready or not record.alive or not SIDE_IDS[tonumber(id) or 0] or record.sideDone[track] then
+		return
+	end
+
+	forgetTrack(record.sideDone, track)
+
+	local now = os.clock()
+	if record.sideAt and now - record.sideAt < SIDE_COOLDOWN then
+		return
+	end
+
+	sideQueue(record, { record = record, track = track, seenAt = now - track.TimePosition })
+end
+
+---A side dash marker is in the enemy: it appeared just now, or it is found there by the scan.
+---@param record table
+---@param marker Instance
+function SideDash.onMarker(record, marker)
+	if not sideOn() or not record.ready or not record.alive or record.sideDone[marker] then
+		return
+	end
+
+	record.sideDone[marker] = true
+
+	local now = os.clock()
+	if record.sideAt and now - record.sideAt < SIDE_COOLDOWN then
+		return
+	end
+
+	sideQueue(record, { record = record, marker = marker, seenAt = now })
+end
+
+---Forget everything a dash was about to do.
+function SideDash.reset()
+	table.clear(SideDash.list)
+end
+
+-- Consecutive Block. A string of punches is blocked from the first frame it is aimed at us in reach, and the block is
+-- let go of a moment before the string ends, so the player can M1 back in its endlag. The hold is renewed every frame
+-- instead of held open, so nothing can leave block stuck, and the aim test is the one the auto block uses.
+
+---Let go of one string's block.
+---@param item table
+local function consecRelease(item)
+	Block.cut(item, os.clock())
+end
+
+---Follow a string from the moment it starts.
+---@param record table
+---@param track AnimationTrack
+---@param id string
+function Consec.onTrack(record, track, id)
+	if not Settings.consecBlock or not record.ready or not record.alive or tonumber(id) ~= CONSEC_ID or record.consecDone[track] then
+		return
+	end
+
+	for _, item in ipairs(Consec.list) do
+		if item.track == track then
+			return
+		end
+	end
+
+	forgetTrack(record.consecDone, track)
+
+	local now = os.clock()
+	local speed = track.Speed > 0 and track.Speed or 1
+	local length = track.Length > 0 and track.Length or CONSEC_FALLBACK
+	local began = now - track.TimePosition / speed
+	table.insert(Consec.list, { record = record, track = track, holding = false, endsAt = began + length / speed, ping = pingLead(now) })
+
+	-- Judged on the spot, so the block goes up on the frame the string is seen.
+	local root = getRoot()
+	if root then
+		Consec.judge(now, root)
+	end
+end
+
+---Block the strings that are aimed at us in reach, and finish the ones that are over.
+---@param now number
+---@param root BasePart
+function Consec.judge(now, root)
+	if not Settings.consecBlock then
+		if #Consec.list > 0 then
+			Consec.reset()
+		end
+
+		return
+	end
+
+	local myPos = root.Position
+
+	for index = #Consec.list, 1, -1 do
+		local item = Consec.list[index]
+		local record, track = item.record, item.track
+		local over = not track.IsPlaying or now >= item.endsAt - Settings.consecLead / 1000
+		local dead = not record.alive or not record.root.Parent or selfDown() or swingCancelled(record)
+		if dead or over then
+			if item.holding then
+				consecRelease(item)
+			end
+
+			table.remove(Consec.list, index)
+		else
+			local distance, toMe = flatOffset(record, myPos)
+			if item.holding then
+				if distance > CONSEC_RANGE + RELEASE_PAST then
+					item.holding = false
+					consecRelease(item)
+				else
+					Block.hold(item, MARKER_RENEW + item.ping, now)
+				end
+			else
+				local aimed = distance <= CONSEC_RANGE and swingAimed(record, toMe, distance)
+				if aimed and answerable(record) and not (isrbxactive and not isrbxactive()) then
+					item.holding = true
+					Consec.count += 1
+					Block.hold(item, MARKER_RENEW + item.ping, now)
+				end
+			end
+		end
+	end
+end
+
+---Let go of everything.
+function Consec.reset()
+	for _, item in ipairs(Consec.list) do
+		if item.holding then
+			consecRelease(item)
+		end
+	end
+
+	table.clear(Consec.list)
+end
+
+---Hand an animation an enemy is playing to every feature that wants it.
+---@param record table
+---@param track AnimationTrack
+local function dispatchTrack(record, track)
+	if not track.IsPlaying then
+		return
+	end
+
+	local id = getAnimationId(track)
+	if not id then
+		return
+	end
+
+	AutoBlock.onTrack(record, track, id)
+	Shove.onTrack(record, track, id)
+	SideDash.onTrack(record, track, id)
+	Consec.onTrack(record, track, id)
+end
+
+---Read every enemy near enough once, and find the swings, shoves and strings nothing announced.
+---@param now number
+---@param myPos Vector3
+local function scan(now, myPos)
+	local wantBlock, wantShove = active(), Settings.shoveM1
+	local wantSide = sideOn()
+	if not (wantBlock or wantShove or wantSide or Settings.consecBlock) then
+		return
+	end
+
+	Enemies.sync(now)
+
+	local reach = math.max(Settings.blockRange, SHOVE_RANGE, CONSEC_RANGE) + SLACK
+	if Settings.sideClose then
+		reach = math.max(reach, Settings.sideCloseRange + SLACK)
+	end
+
+	if Settings.sideFar then
+		reach = math.max(reach, Settings.sideFarRange + SLACK)
+	end
+
+	for _, record in pairs(Enemies.byModel) do
+		if record.ready and record.alive and record.root.Parent and isNear(record, myPos, reach) then
+			for _, track in ipairs(record.source:GetPlayingAnimationTracks()) do
+				dispatchTrack(record, track)
+			end
+
+			if wantBlock then
+				local marker = record.model:FindFirstChild("M1ing")
+				record.m1ing = marker
+				if marker then
+					AutoBlock.onMarker(record, marker)
+				end
+			end
+
+			if wantShove then
+				local marker = record.model:FindFirstChild("Shove", true)
+				if marker then
+					Shove.onMarker(record, marker)
+				end
+			end
+
+			if wantSide then
+				local marker = record.model:FindFirstChild(SIDE_MARKER)
+				if marker then
+					SideDash.onMarker(record, marker)
+				end
+			end
+		end
+	end
+end
+
+---One pass of every feature: find, judge, answer, and keep block in step with the holds.
+---@param now number
+local function combatStep(now)
+	faceApply()
+
+	if not active() and #AutoBlock.list > 0 then
+		AutoBlock.reset()
+	end
+
+	if not Settings.shoveM1 and (#Shove.list > 0 or #Shove.again > 0) then
+		Shove.reset()
+	end
+
+	if not sideOn() and #SideDash.list > 0 then
+		SideDash.reset()
+	end
+
+	local root = getRoot()
+	if not root then
+		return
+	end
+
+	local myPos = root.Position
+	scan(now, myPos)
+	AutoBlock.judge(now, root)
+
+	if Settings.shoveM1 then
+		Shove.answer(now, myPos)
+		Shove.repeatPass(now, myPos)
+	end
+
+	if sideOn() then
+		SideDash.answer(now, myPos)
+	end
+
+	Consec.judge(now, root)
+	Block.update(now)
+end
+
+---Listen to one fighter.
+---@param model Instance
+function Enemies.add(model)
+	if Crust.dead or Enemies.byModel[model] or not model:IsA("Model") or model == localPlayer.Character then
+		return
+	end
+
+	if playersService:GetPlayerFromCharacter(model) == localPlayer then
+		return
+	end
+
+	local record = { model = model, alive = true, ready = false, connections = {}, listened = {}, blockDone = setmetatable({}, { __mode = "k" }), shoveDone = setmetatable({}, { __mode = "k" }), sideDone = setmetatable({}, { __mode = "k" }), consecDone = setmetatable({}, { __mode = "k" }) }
+	Enemies.byModel[model] = record
+
+	task.spawn(function()
+		local humanoid = model:WaitForChild("Humanoid", 5)
+		local root = model:WaitForChild("HumanoidRootPart", 5)
+
+		-- The wait can end after the fighter is gone, or after it was removed by hand: then there is nothing to keep.
+		if Crust.dead or Enemies.byModel[model] ~= record or not humanoid or not root then
+			if Enemies.byModel[model] == record then
+				Enemies.remove(model)
+			end
+
+			return
+		end
+
+		record.humanoid = humanoid
+		record.root = root
+		record.source = humanoid:FindFirstChildOfClass("Animator") or humanoid
+
+		local function listen(source)
+			if record.listened[source] then
+				return
+			end
+
+			record.listened[source] = true
+			table.insert(record.connections, source.AnimationPlayed:Connect(function(track)
+				guard("animation", dispatchTrack, record, track)
+			end))
+		end
+
+		listen(record.source)
+		table.insert(record.connections, humanoid.ChildAdded:Connect(function(child)
+			if child:IsA("Animator") then
+				record.source = child
+				listen(child)
+			end
+		end))
+		table.insert(record.connections, model.DescendantAdded:Connect(function(instance)
+			if instance.Name == "M1ing" and instance.Parent == model then
+				guard("marker", AutoBlock.onMarker, record, instance)
+			elseif instance.Name == "Shove" then
+				guard("marker", Shove.onMarker, record, instance)
+			elseif instance.Name == SIDE_MARKER and instance.Parent == model then
+				guard("marker", SideDash.onMarker, record, instance)
+			end
+		end))
+		table.insert(record.connections, humanoid.Died:Connect(function()
+			record.alive = false
+		end))
+
+		record.ready = true
+	end)
+end
+
+---Let go of one fighter and everything that was following it.
+---@param model Instance
+function Enemies.remove(model)
+	local record = Enemies.byModel[model]
+	if not record then
+		return
+	end
+
+	record.alive = false
+	for _, connection in ipairs(record.connections) do
+		connection:Disconnect()
+	end
+
+	for index = #Shove.list, 1, -1 do
+		if Shove.list[index].record == record then
+			table.remove(Shove.list, index)
+		end
+	end
+
+	for index = #SideDash.list, 1, -1 do
+		if SideDash.list[index].record == record then
+			table.remove(SideDash.list, index)
+		end
+	end
+
+	Enemies.byModel[model] = nil
+end
+
+---Match the folder against the records: add what is missing, drop what has left the game.
+---@param now number
+function Enemies.sync(now)
+	local live = Enemies.live
+	if not live or now - Enemies.syncAt < SYNC then
+		return
+	end
+
+	Enemies.syncAt = now
+	for _, model in ipairs(live:GetChildren()) do
+		Enemies.add(model)
+	end
+
+	for model in pairs(Enemies.byModel) do
+		if not model.Parent then
+			Enemies.remove(model)
+		end
+	end
+end
+
+---Start following the folder the fighters stand in.
+function Enemies.start()
+	task.spawn(function()
+		local live = workspace:WaitForChild("Live", 15)
+		if Crust.dead or not live then
+			return
+		end
+
+		Enemies.live = live
+		for _, model in ipairs(live:GetChildren()) do
+			Enemies.add(model)
+		end
+
+		connect(live.ChildAdded, Enemies.add)
+		connect(live.ChildRemoved, Enemies.remove)
+	end)
+end
+
+---Run the auto block once per frame.
+local function onStep()
+	guard("combat", combatStep, os.clock())
+end
+
+---Start the combat code: the fighters, the two passes of every frame, and a clean slate for every new character.
+local function startCombat()
+	Enemies.start()
+
+	-- A new character starts with nothing held.
+	connect(localPlayer.CharacterRemoving, function()
+		AutoBlock.reset()
+		Shove.reset()
+		SideDash.reset()
+		Consec.reset()
+		Block.reset(false)
+	end)
+
+	connect(runService.PreSimulation, onStep)
+	connect(runService.Heartbeat, onStep)
+end
+
+---Let go of every swing and of block, and stop following the fighters.
+local function stopCombat()
+	Crust.held = false
+	AutoBlock.reset()
+	Shove.reset()
+	SideDash.reset()
+	Consec.reset()
+	Block.reset(true)
+
+	for model in pairs(Enemies.byModel) do
+		Enemies.remove(model)
+	end
+end
+
 -- Input.
 
 ---A key started.
@@ -1180,9 +2634,16 @@ local function onInputBegan(input, processed)
 
 	if input.KeyCode.Name == Settings.menuKey then
 		Gui.setOpen(not Gui.window.Visible)
-	elseif Settings.blockKey ~= "None" and input.KeyCode.Name == Settings.blockKey and Settings.blockMode == "Toggle" then
-		Gui.set("autoBlock", not Settings.autoBlock)
-		Gui.toast("Auto Block " .. (Settings.autoBlock and "on" or "off"))
+	elseif Settings.sideKey ~= "None" and input.KeyCode.Name == Settings.sideKey then
+		Crust.sideEnabled = not Crust.sideEnabled
+		Gui.toast("Side Dash M1 " .. (Crust.sideEnabled and "on" or "off"))
+	elseif Settings.blockKey ~= "None" and input.KeyCode.Name == Settings.blockKey then
+		if Settings.blockMode == "Hold" then
+			Crust.held = true
+		else
+			Gui.set("autoBlock", not Settings.autoBlock)
+			Gui.toast("Auto Block " .. (Settings.autoBlock and "on" or "off"))
+		end
 	end
 end
 
@@ -1191,6 +2652,7 @@ end
 ---Stop everything and clean up.
 function Crust.detach()
 	Crust.dead = true
+	stopCombat()
 	if crustMaid then
 		crustMaid:clean()
 	end
@@ -1203,6 +2665,7 @@ local function initializeScript()
 	crustMaid = Maid.new()
 	Config.load()
 	Gui.build()
+	startCombat()
 
 	connect(userInputService.InputBegan, onInputBegan)
 	connect(userInputService.InputChanged, function(input)
@@ -1213,6 +2676,10 @@ local function initializeScript()
 	connect(userInputService.InputEnded, function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 then
 			Gui.dragging = nil
+		end
+
+		if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode.Name == Settings.blockKey then
+			Crust.held = false
 		end
 	end)
 
