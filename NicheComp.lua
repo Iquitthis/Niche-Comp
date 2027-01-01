@@ -36,7 +36,8 @@ local DASH_IDS = { [10480793962] = true, [10480796021] = true }
 
 -- Side Dash Booster: the least flat speed that counts as the dash pushing us, how long to wait for it to start, and
 -- the most extra time it may be carried on for.
-local DASH_MIN_SPEED = 30
+local DASH_MIN_SPEED = 22
+local DASH_WINDOW = 1.2
 local DASH_GRACE = 0.6
 local DASH_MAX_EXTRA = 0.6
 
@@ -780,10 +781,31 @@ function Dash.attach(character)
 	end))
 end
 
+---Whether a track is a side dash: a known id, or a name that says so.
+---@param track AnimationTrack
+---@return boolean
+local function isSideDash(track)
+	if DASH_IDS[animationNumber(track)] then
+		return true
+	end
+
+	local name = string.lower(track.Name .. " " .. (track.Animation and track.Animation.Name or ""))
+	if not string.find(name, "dash", 1, true) then
+		return false
+	end
+
+	return string.find(name, "side", 1, true) ~= nil or string.find(name, "left", 1, true) ~= nil or string.find(name, "right", 1, true) ~= nil
+end
+
 ---A side dash has started: watch how far it carries us.
 ---@param track AnimationTrack
 function Dash.seen(track)
-	if not Sophy.settings.dash or not DASH_IDS[animationNumber(track)] then
+	if not Sophy.settings.dash or not isSideDash(track) then
+		return
+	end
+
+	local root = getRoot()
+	if not root then
 		return
 	end
 
@@ -791,10 +813,12 @@ function Dash.seen(track)
 	Dash.phase = "watch"
 	Dash.startedAt = now
 	Dash.lastAt = now
+	Dash.lastPosition = root.Position
 	Dash.peak = 0
 	Dash.traveled = 0
 	Dash.moving = false
 	Dash.velocity = nil
+	Dash.info = "anim " .. tostring(animationNumber(track))
 end
 
 ---Forget the dash being followed.
@@ -803,7 +827,8 @@ function Dash.reset()
 	Dash.velocity = nil
 end
 
----Measure the game's own dash, then carry on at the same speed for the extra distance the slider asks for.
+---Measure the game's own dash from how the root part moves, then carry on at the same speed for the extra distance
+---the slider asks for.
 ---@param now number
 function Dash.step(now)
 	local phase = Dash.phase
@@ -817,27 +842,35 @@ function Dash.step(now)
 		return Dash.reset()
 	end
 
-	local velocity = root.AssemblyLinearVelocity
-	local flat = Vector3.new(velocity.X, 0, velocity.Z)
-	local speed = flat.Magnitude
-	local delta = math.min(now - Dash.lastAt, 0.1)
+	local delta = now - Dash.lastAt
+	if delta < 0.001 then
+		return
+	end
+
+	local position = root.Position
+	local moved = Vector3.new(position.X - Dash.lastPosition.X, 0, position.Z - Dash.lastPosition.Z)
+	local speed = moved.Magnitude / delta
 	Dash.lastAt = now
+	Dash.lastPosition = position
 
 	if phase == "extend" then
 		if now >= Dash.endsAt then
 			return Dash.reset()
 		end
 
-		root.AssemblyLinearVelocity = Vector3.new(Dash.velocity.X, velocity.Y, Dash.velocity.Z)
+		local current = root.AssemblyLinearVelocity
+		root.AssemblyLinearVelocity = Vector3.new(Dash.velocity.X, current.Y, Dash.velocity.Z)
 		return
 	end
 
 	-- The game's own push: follow it until it fades.
-	if speed >= DASH_MIN_SPEED then
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local floor = math.max(DASH_MIN_SPEED, (humanoid and humanoid.WalkSpeed or 16) * 1.5)
+	if speed >= floor and delta < 0.2 then
 		Dash.moving = true
-		Dash.traveled = Dash.traveled + speed * delta
+		Dash.traveled = Dash.traveled + moved.Magnitude
 		if speed >= Dash.peak * 0.6 then
-			Dash.velocity = flat
+			Dash.velocity = moved / delta
 		end
 
 		Dash.peak = math.max(Dash.peak, speed)
@@ -851,13 +884,14 @@ function Dash.step(now)
 		return
 	end
 
-	if speed >= math.max(Dash.peak * 0.5, DASH_MIN_SPEED) then
+	if speed >= math.max(Dash.peak * 0.5, floor) and now - Dash.startedAt < DASH_WINDOW then
 		return
 	end
 
 	-- The push is over: the extra time is the extra distance at the speed we measured.
 	local scale = Sophy.settings.dashScale
 	local extra = Dash.traveled * (scale - 1) / Dash.velocity.Magnitude
+	Dash.info = string.format("%s  %.0f studs", Dash.info, Dash.traveled)
 	if scale <= 1.001 or extra < 0.02 then
 		return Dash.reset()
 	end
@@ -1093,7 +1127,7 @@ function Gui.build()
 	buildCard(Gui.tabs.Combat.page, "consec", "Consecutive Block", "Holds block through their punch string.", "]", 1, 0)
 	buildCard(Gui.tabs.Movement.page, "dash", "Side Dash Booster", "", ";", 0, 0, true)
 
-	Gui.stats = label(window, { Text = "", TextColor3 = COLORS.dim, TextSize = 11, TextYAlignment = Enum.TextYAlignment.Top, Size = UDim2.fromOffset(SIDE_WIDTH - 28, 48), Position = UDim2.fromOffset(18, WINDOW_HEIGHT - 120) })
+	Gui.stats = label(window, { Text = "", TextColor3 = COLORS.dim, TextSize = 11, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, Size = UDim2.fromOffset(SIDE_WIDTH - 28, 64), Position = UDim2.fromOffset(18, WINDOW_HEIGHT - 134) })
 	label(window, { Text = "Right Shift  menu\nDelete  unload", TextColor3 = COLORS.dim, TextSize = 11, TextYAlignment = Enum.TextYAlignment.Top, Size = UDim2.fromOffset(SIDE_WIDTH - 28, 30), Position = UDim2.fromOffset(18, WINDOW_HEIGHT - 58) })
 
 	-- Drag by the header.
@@ -1129,7 +1163,7 @@ function Gui.tick(now)
 	end
 
 	Gui.statsAt = now
-	Gui.stats.Text = string.format("shove  %d\nconsecutive  %d\nside dash  %d", Sophy.shoveCount, Sophy.consecCount, Sophy.dashCount)
+	Gui.stats.Text = string.format("shove  %d\nconsecutive  %d\nside dash  %d\n%s", Sophy.shoveCount, Sophy.consecCount, Sophy.dashCount, Dash.info or "")
 end
 
 ---Unload: let go of everything and remove the window.
