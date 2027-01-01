@@ -53,6 +53,7 @@ local DEFAULTS = {
 	blockHold = 40,
 	shoveM1 = false,
 	shoveFace = true,
+	shoveKey = "None",
 	shoveDelay = 0,
 	sideClose = false,
 	sideCloseRange = 20,
@@ -64,6 +65,7 @@ local DEFAULTS = {
 	sideKey = "None",
 	consecBlock = false,
 	consecLead = 50,
+	consecKey = "None",
 	showWatermark = true,
 	menuKey = "RightShift",
 	uiScale = 100,
@@ -1097,6 +1099,7 @@ function Gui.build()
 
 	local shove = Gui.card(right, "Shove M1")
 	Gui.toggle(shove, "Enabled", "shoveM1")
+	Gui.keybind(shove, "Key", "shoveKey")
 	Gui.toggle(shove, "Face enemy", "shoveFace")
 	Gui.slider(shove, "Delay", "shoveDelay", " ms")
 	Crust.shoveStat = Gui.note(shove, "none yet")
@@ -1116,6 +1119,7 @@ function Gui.build()
 
 	local consec = Gui.card(right, "Consecutive Block")
 	Gui.toggle(consec, "Enabled", "consecBlock")
+	Gui.keybind(consec, "Key", "consecKey")
 	Gui.slider(consec, "Unblock lead", "consecLead", " ms")
 	Gui.note(consec, "Blocks a string of punches from the first frame it is aimed at you, and lets go a moment before it ends so your next M1 is free.")
 
@@ -1272,15 +1276,12 @@ local SHOVE_COOLDOWN = 0.5
 local SHOVE_LIFE = 0.5
 local SHOVE_LOOKAHEAD = 0.1
 local SHOVE_HOLD = 0.04
--- Side Dash M1: the side dash animations, how far the M1 may be answered with no aim test, how much the dasher must face
--- us (the cosine of the angle), how long before the same dasher is answered again, how long a dash stays worth
--- answering (longer than the longest delay), and how long the click is held.
+-- Side Dash M1: the side dash animations, how long before the same dasher is answered again, how long a dash stays
+-- worth answering (longer than the longest delay), and how long the click is held.
 local SIDE_IDS = { [10480793962] = true, [10480796021] = true }
 local SIDE_MARKER = "SideDash"
-local SIDE_CLOSE = 4
-local SIDE_AIM = 0
 local SIDE_COOLDOWN = 0.7
-local SIDE_LIFE = 0.6
+local SIDE_LIFE = 0.8
 local SIDE_HOLD = 0.04
 local M1_GAP = 0.12
 local M1_RESUME = 0.26
@@ -2102,18 +2103,17 @@ local function sideDelay(distance)
 	return nil
 end
 
----Whether the dasher is turned our way (not asked of one on top of us).
----@param record table
----@param toMe Vector3
----@param distance number
+---Whether a track is a side dash: by its animation, or by its name for a dash whose id is not known.
+---@param track AnimationTrack
+---@param id string
 ---@return boolean
-local function sideAimed(record, toMe, distance)
-	if distance <= SIDE_CLOSE or toMe.Magnitude < 0.01 then
+local function sideTrack(track, id)
+	if SIDE_IDS[tonumber(id) or 0] then
 		return true
 	end
 
-	local look = record.root.CFrame.LookVector * FLAT
-	return look.Magnitude < 0.01 or look.Unit:Dot(toMe.Unit) >= SIDE_AIM
+	local name = string.lower(track.Name)
+	return name:find("side", 1, true) ~= nil and name:find("dash", 1, true) ~= nil
 end
 
 ---Answer the dashes being followed whose mode covers them and whose delay is up: the nearest first, one click at a time.
@@ -2145,9 +2145,9 @@ function SideDash.answer(now, myPos)
 	local best, bestDistance
 	for _, item in ipairs(SideDash.list) do
 		local record = item.record
-		local distance, toMe = flatOffset(record, myPos)
+		local distance = flatOffset(record, myPos)
 		local delay = sideDelay(distance)
-		if delay and now >= item.seenAt + delay and sideAimed(record, toMe, distance) and answerable(record) and canM1(record) then
+		if delay and now >= item.seenAt + delay and answerable(record) and canM1(record) then
 			if not best or distance < bestDistance then
 				best, bestDistance = item, distance
 			end
@@ -2169,7 +2169,7 @@ function SideDash.answer(now, myPos)
 	SideDash.count += 1
 
 	if Crust.sideStat then
-		Crust.sideStat.Text = string.format("%d caught  |  %d ms", SideDash.count, math.floor((os.clock() - best.seenAt) * 1000 + 0.5))
+		Crust.sideStat.Text = string.format("%d caught  |  %d ms after the dash began", SideDash.count, math.floor((os.clock() - best.seenAt) * 1000 + 0.5))
 	end
 end
 
@@ -2192,6 +2192,13 @@ local function sideQueue(record, item)
 	end
 
 	table.insert(SideDash.list, item)
+
+	local root = getRoot()
+	if root and Crust.sideStat then
+		local distance = flatOffset(record, root.Position)
+		Crust.sideStat.Text = string.format("seen %s at %d studs  |  %d caught", item.track and "track" or "marker", math.floor(distance + 0.5), SideDash.count)
+	end
+
 	sideNow()
 end
 
@@ -2200,7 +2207,7 @@ end
 ---@param track AnimationTrack
 ---@param id string
 function SideDash.onTrack(record, track, id)
-	if not sideOn() or not record.ready or not record.alive or not SIDE_IDS[tonumber(id) or 0] or record.sideDone[track] then
+	if not sideOn() or not record.ready or not record.alive or record.sideDone[track] or not sideTrack(track, id) then
 		return
 	end
 
@@ -2634,6 +2641,12 @@ local function onInputBegan(input, processed)
 
 	if input.KeyCode.Name == Settings.menuKey then
 		Gui.setOpen(not Gui.window.Visible)
+	elseif Settings.shoveKey ~= "None" and input.KeyCode.Name == Settings.shoveKey then
+		Gui.set("shoveM1", not Settings.shoveM1)
+		Gui.toast("Shove M1 " .. (Settings.shoveM1 and "on" or "off"))
+	elseif Settings.consecKey ~= "None" and input.KeyCode.Name == Settings.consecKey then
+		Gui.set("consecBlock", not Settings.consecBlock)
+		Gui.toast("Consecutive Block " .. (Settings.consecBlock and "on" or "off"))
 	elseif Settings.sideKey ~= "None" and input.KeyCode.Name == Settings.sideKey then
 		Crust.sideEnabled = not Crust.sideEnabled
 		Gui.toast("Side Dash M1 " .. (Crust.sideEnabled and "on" or "off"))
