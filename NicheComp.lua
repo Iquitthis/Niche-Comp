@@ -22,6 +22,7 @@ local CONFIG_PATH = FOLDER .. "/config.json"
 local MENU_KEY = Enum.KeyCode.RightShift
 local SHOVE_KEY = Enum.KeyCode.LeftBracket
 local CONSEC_KEY = Enum.KeyCode.RightBracket
+local DASH_KEY = Enum.KeyCode.Semicolon
 local PANIC_KEY = Enum.KeyCode.Delete
 local BLOCK_KEY = Enum.KeyCode.F
 local PRESS = { Goal = "KeyPress", Key = BLOCK_KEY }
@@ -31,6 +32,21 @@ local FLAT = Vector3.new(1, 0, 1)
 -- The animations: the game's shove and its string of consecutive punches.
 local SHOVE_ID = 10471336737
 local CONSEC_ID = 10466974800
+local DASH_IDS = { [10480793962] = true, [10480796021] = true }
+
+-- Side Dash Booster: the least flat speed that counts as the dash pushing us, how long to wait for it to start, and
+-- the most extra time it may be carried on for.
+local DASH_MIN_SPEED = 30
+local DASH_GRACE = 0.6
+local DASH_MAX_EXTRA = 0.6
+
+-- The window.
+local WINDOW_WIDTH = 600
+local WINDOW_HEIGHT = 380
+local SIDE_WIDTH = 160
+local CARD_WIDTH = 190
+local CARD_HEIGHT = 112
+local TABS = { "Combat", "Movement" }
 
 -- Shove M1: how far away a shove is answered, how near an enemy may be without having to face us, the least the
 -- enemy must face us (the cosine of the angle) beyond that, how long before the same enemy is answered again, how long
@@ -77,6 +93,8 @@ local DOWN_STATES = {
 
 local COLORS = {
 	panel = Color3.fromRGB(18, 18, 22),
+	side = Color3.fromRGB(14, 14, 18),
+	card = Color3.fromRGB(24, 24, 30),
 	line = Color3.fromRGB(40, 40, 48),
 	text = Color3.fromRGB(232, 232, 238),
 	dim = Color3.fromRGB(128, 128, 140),
@@ -88,14 +106,15 @@ local COLORS = {
 
 -- State.
 local localPlayer = playersService.LocalPlayer
-local Sophy = { settings = { shove = false, consec = false }, shoveCount = 0, consecCount = 0, dead = false }
+local Sophy = { settings = { shove = false, consec = false, dash = false, dashScale = 1.4 }, shoveCount = 0, consecCount = 0, dashCount = 0, dead = false }
 local Maid = { tasks = {} }
 local Enemies = { byModel = {}, sweepAt = 0 }
 local Block = { holding = false, holds = {}, pausedUntil = 0 }
 local M1 = { nextAt = 0 }
 local Shove = { list = {}, again = {} }
 local Consec = { list = {} }
-local Gui = { rows = {}, statsAt = 0 }
+local Dash = {}
+local Gui = { rows = {}, tabs = {}, statsAt = 0 }
 local Config = {}
 local warned = {}
 local pingAt, pingValue = -1, 0
@@ -740,6 +759,114 @@ function Enemies.start()
 	connect(live.ChildRemoved, Enemies.remove)
 end
 
+---Follow the local character's animator for side dashes.
+---@param character Model
+function Dash.attach(character)
+	if Dash.conn then
+		Dash.conn:Disconnect()
+		Dash.conn = nil
+	end
+
+	Dash.reset()
+
+	local humanoid = character:WaitForChild("Humanoid", 10)
+	local animator = humanoid and humanoid:WaitForChild("Animator", 10)
+	if not animator or Sophy.dead or localPlayer.Character ~= character then
+		return
+	end
+
+	Dash.conn = Maid.give(animator.AnimationPlayed:Connect(function(track)
+		guard("dash", Dash.seen, track)
+	end))
+end
+
+---A side dash has started: watch how far it carries us.
+---@param track AnimationTrack
+function Dash.seen(track)
+	if not Sophy.settings.dash or not DASH_IDS[animationNumber(track)] then
+		return
+	end
+
+	local now = os.clock()
+	Dash.phase = "watch"
+	Dash.startedAt = now
+	Dash.lastAt = now
+	Dash.peak = 0
+	Dash.traveled = 0
+	Dash.moving = false
+	Dash.velocity = nil
+end
+
+---Forget the dash being followed.
+function Dash.reset()
+	Dash.phase = nil
+	Dash.velocity = nil
+end
+
+---Measure the game's own dash, then carry on at the same speed for the extra distance the slider asks for.
+---@param now number
+function Dash.step(now)
+	local phase = Dash.phase
+	if not phase then
+		return
+	end
+
+	local character = localPlayer.Character
+	local root = getRoot()
+	if not Sophy.settings.dash or not root or selfDown() or hasChild(character, IGNORE_LOCAL) then
+		return Dash.reset()
+	end
+
+	local velocity = root.AssemblyLinearVelocity
+	local flat = Vector3.new(velocity.X, 0, velocity.Z)
+	local speed = flat.Magnitude
+	local delta = math.min(now - Dash.lastAt, 0.1)
+	Dash.lastAt = now
+
+	if phase == "extend" then
+		if now >= Dash.endsAt then
+			return Dash.reset()
+		end
+
+		root.AssemblyLinearVelocity = Vector3.new(Dash.velocity.X, velocity.Y, Dash.velocity.Z)
+		return
+	end
+
+	-- The game's own push: follow it until it fades.
+	if speed >= DASH_MIN_SPEED then
+		Dash.moving = true
+		Dash.traveled = Dash.traveled + speed * delta
+		if speed >= Dash.peak * 0.6 then
+			Dash.velocity = flat
+		end
+
+		Dash.peak = math.max(Dash.peak, speed)
+	end
+
+	if not Dash.moving then
+		if now - Dash.startedAt > DASH_GRACE then
+			Dash.reset()
+		end
+
+		return
+	end
+
+	if speed >= math.max(Dash.peak * 0.5, DASH_MIN_SPEED) then
+		return
+	end
+
+	-- The push is over: the extra time is the extra distance at the speed we measured.
+	local scale = Sophy.settings.dashScale
+	local extra = Dash.traveled * (scale - 1) / Dash.velocity.Magnitude
+	if scale <= 1.001 or extra < 0.02 then
+		return Dash.reset()
+	end
+
+	Dash.phase = "extend"
+	Dash.endsAt = now + math.min(extra, DASH_MAX_EXTRA)
+	Sophy.dashCount = Sophy.dashCount + 1
+end
+
 ---Read the saved switches.
 function Config.load()
 	local success, data = pcall(function()
@@ -747,10 +874,14 @@ function Config.load()
 	end)
 
 	if success and type(data) == "table" then
-		for _, key in ipairs({ "shove", "consec" }) do
+		for _, key in ipairs({ "shove", "consec", "dash" }) do
 			if type(data[key]) == "boolean" then
 				Sophy.settings[key] = data[key]
 			end
+		end
+
+		if type(data.dashScale) == "number" then
+			Sophy.settings.dashScale = math.clamp(math.floor(data.dashScale * 20 + 0.5) / 20, 1, 2)
 		end
 	end
 end
@@ -804,34 +935,90 @@ end
 ---@param name string
 function Sophy.toggle(name)
 	Sophy.settings[name] = not Sophy.settings[name]
+	if name == "dash" then
+		Dash.reset()
+	end
+
 	Config.save()
 	Gui.refresh(true)
 end
 
----One row of the window: a name, its key and a switch.
----@param window Frame
+---A card in the grid: a name, what it does, its key and a switch. The card may carry a slider.
+---@param page Frame
 ---@param name string
 ---@param title string
+---@param text string
 ---@param keyText string
----@param top number
-local function buildRow(window, name, title, keyText, top)
-	local row = create("TextButton", { Name = name, Text = "", AutoButtonColor = false, BackgroundTransparency = 1, Size = UDim2.new(1, -24, 0, 40), Position = UDim2.fromOffset(12, top) }, window)
-	label(row, { Text = title, TextColor3 = COLORS.text, TextSize = 14, Size = UDim2.new(1, -60, 0, 20), Position = UDim2.fromOffset(6, 3) })
-	label(row, { Text = "key  " .. keyText, TextColor3 = COLORS.dim, TextSize = 11, Size = UDim2.new(1, -60, 0, 14), Position = UDim2.fromOffset(6, 22) })
+---@param column number
+---@param line number
+---@param slider boolean?
+local function buildCard(page, name, title, text, keyText, column, line, slider)
+	local card = create("Frame", { Name = name, Size = UDim2.fromOffset(CARD_WIDTH, CARD_HEIGHT), Position = UDim2.fromOffset(column * (CARD_WIDTH + 14), line * (CARD_HEIGHT + 14)), BackgroundColor3 = COLORS.card, BorderSizePixel = 0 }, page)
+	corner(card, 10)
+	create("UIStroke", { Color = COLORS.line, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, card)
 
-	local pill = create("Frame", { Size = UDim2.fromOffset(40, 22), Position = UDim2.new(1, -46, 0.5, -11), BackgroundColor3 = COLORS.off, BorderSizePixel = 0 }, row)
+	label(card, { Text = title, Font = Enum.Font.GothamMedium, TextColor3 = COLORS.text, TextSize = 14, Size = UDim2.new(1, -80, 0, 20), Position = UDim2.fromOffset(14, 12) })
+	label(card, { Text = "key  " .. keyText, TextColor3 = COLORS.dim, TextSize = 11, Size = UDim2.new(1, -80, 0, 14), Position = UDim2.fromOffset(14, 32) })
+
+	local pill = create("Frame", { Size = UDim2.fromOffset(40, 22), Position = UDim2.new(1, -54, 0, 14), BackgroundColor3 = COLORS.off, BorderSizePixel = 0 }, card)
 	corner(pill, 11)
 	local knob = create("Frame", { Size = UDim2.fromOffset(16, 16), Position = UDim2.fromOffset(3, 3), BackgroundColor3 = COLORS.knobOff, BorderSizePixel = 0 }, pill)
 	corner(knob, 8)
 
-	connect(row.MouseButton1Click, function()
+	local area = create("TextButton", { Text = "", AutoButtonColor = false, BackgroundTransparency = 1, Size = slider and UDim2.new(1, 0, 0, 56) or UDim2.fromScale(1, 1) }, card)
+	connect(area.MouseButton1Click, function()
 		Sophy.toggle(name)
 	end)
 
 	Gui.rows[name] = { pill = pill, knob = knob }
+
+	if not slider then
+		label(card, { Text = text, TextColor3 = COLORS.dim, TextSize = 11, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, Size = UDim2.new(1, -28, 0, 32), Position = UDim2.fromOffset(14, 60) })
+		return
+	end
+
+	label(card, { Text = "Length", TextColor3 = COLORS.dim, TextSize = 11, Size = UDim2.fromOffset(80, 14), Position = UDim2.fromOffset(14, 62) })
+	Gui.value = label(card, { Text = "", Font = Enum.Font.GothamMedium, TextColor3 = COLORS.text, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Right, Size = UDim2.fromOffset(70, 14), Position = UDim2.new(1, -84, 0, 62) })
+
+	local track = create("Frame", { Size = UDim2.new(1, -28, 0, 6), Position = UDim2.fromOffset(14, 90), BackgroundColor3 = COLORS.off, BorderSizePixel = 0 }, card)
+	corner(track, 3)
+	local fill = create("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = COLORS.on, BorderSizePixel = 0 }, track)
+	corner(fill, 3)
+	local thumb = create("Frame", { Size = UDim2.fromOffset(14, 14), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0, 0.5), BackgroundColor3 = COLORS.on, BorderSizePixel = 0 }, track)
+	corner(thumb, 7)
+	Gui.slider = { fill = fill, thumb = thumb }
+
+	local hit = create("TextButton", { Text = "", AutoButtonColor = false, BackgroundTransparency = 1, Size = UDim2.new(1, -16, 0, 28), Position = UDim2.fromOffset(8, 79) }, card)
+	local sliding = false
+
+	local function setFrom(x)
+		local alpha = math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+		Sophy.settings.dashScale = math.floor((1 + alpha) * 20 + 0.5) / 20
+		Gui.refresh(false)
+	end
+
+	connect(hit.InputBegan, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			sliding = true
+			setFrom(input.Position.X)
+		end
+	end)
+
+	connect(userInputService.InputChanged, function(input)
+		if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			setFrom(input.Position.X)
+		end
+	end)
+
+	connect(userInputService.InputEnded, function(input)
+		if sliding and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+			sliding = false
+			Config.save()
+		end
+	end)
 end
 
----Draw the switches as they are set.
+---Draw the switches and the slider as they are set.
 ---@param animate boolean
 function Gui.refresh(animate)
 	local info = TweenInfo.new(animate and 0.16 or 0, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
@@ -839,6 +1026,24 @@ function Gui.refresh(animate)
 		local on = Sophy.settings[name]
 		tweenService:Create(row.pill, info, { BackgroundColor3 = on and COLORS.on or COLORS.off }):Play()
 		tweenService:Create(row.knob, info, { BackgroundColor3 = on and COLORS.knobOn or COLORS.knobOff, Position = UDim2.fromOffset(on and 21 or 3, 3) }):Play()
+	end
+
+	if Gui.slider then
+		local alpha = Sophy.settings.dashScale - 1
+		Gui.slider.fill.Size = UDim2.fromScale(alpha, 1)
+		Gui.slider.thumb.Position = UDim2.fromScale(alpha, 0.5)
+		Gui.value.Text = string.format("%.2fx", Sophy.settings.dashScale)
+	end
+end
+
+---Show one tab.
+---@param name string
+function Gui.select(name)
+	for tab, entry in pairs(Gui.tabs) do
+		local on = tab == name
+		entry.page.Visible = on
+		entry.button.BackgroundTransparency = on and 0 or 1
+		entry.button.TextColor3 = on and COLORS.text or COLORS.dim
 	end
 end
 
@@ -855,21 +1060,41 @@ function Gui.build()
 
 	Maid.give(screen)
 
-	local window = create("Frame", { Name = "Window", Size = UDim2.fromOffset(252, 204), Position = UDim2.fromOffset(28, 140), BackgroundColor3 = COLORS.panel, BorderSizePixel = 0 }, screen)
-	corner(window, 12)
+	local window = create("Frame", { Name = "Window", Size = UDim2.fromOffset(WINDOW_WIDTH, WINDOW_HEIGHT), Position = UDim2.fromOffset(60, 90), BackgroundColor3 = COLORS.panel, BorderSizePixel = 0, Active = true }, screen)
+	corner(window, 14)
 	create("UIStroke", { Color = COLORS.line, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, window)
 	Gui.window = window
 
-	local header = create("Frame", { Name = "Header", Size = UDim2.new(1, 0, 0, 44), BackgroundTransparency = 1, Active = true }, window)
-	label(header, { Text = "Sophy", Font = Enum.Font.GothamMedium, TextColor3 = COLORS.text, TextSize = 16, Size = UDim2.fromOffset(120, 44), Position = UDim2.fromOffset(18, 0) })
-	label(header, { Text = "v" .. VERSION, TextColor3 = COLORS.dim, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Right, Size = UDim2.fromOffset(60, 44), Position = UDim2.new(1, -78, 0, 0) })
-	create("Frame", { Size = UDim2.new(1, -24, 0, 1), Position = UDim2.fromOffset(12, 44), BackgroundColor3 = COLORS.line, BorderSizePixel = 0 }, window)
+	local side = create("Frame", { Name = "Side", Size = UDim2.fromOffset(SIDE_WIDTH, WINDOW_HEIGHT), BackgroundColor3 = COLORS.side, BorderSizePixel = 0 }, window)
+	corner(side, 14)
+	create("Frame", { Size = UDim2.new(0, 14, 1, 0), Position = UDim2.new(1, -14, 0, 0), BackgroundColor3 = COLORS.side, BorderSizePixel = 0 }, side)
+	create("Frame", { Size = UDim2.new(0, 1, 1, 0), Position = UDim2.new(1, -1, 0, 0), BackgroundColor3 = COLORS.line, BorderSizePixel = 0 }, window).Position = UDim2.fromOffset(SIDE_WIDTH - 1, 0)
 
-	buildRow(window, "shove", "Shove M1", "[", 54)
-	buildRow(window, "consec", "Consecutive Block", "]", 98)
+	local header = create("Frame", { Name = "Header", Size = UDim2.new(1, 0, 0, 64), BackgroundTransparency = 1, Active = true }, window)
+	label(header, { Text = "Sophy", Font = Enum.Font.GothamMedium, TextColor3 = COLORS.text, TextSize = 18, Size = UDim2.fromOffset(100, 64), Position = UDim2.fromOffset(22, 0) })
+	label(header, { Text = "v" .. VERSION, TextColor3 = COLORS.dim, TextSize = 11, Size = UDim2.fromOffset(40, 64), Position = UDim2.fromOffset(SIDE_WIDTH - 50, 0) })
 
-	Gui.stats = label(window, { Text = "", TextColor3 = COLORS.dim, TextSize = 11, Size = UDim2.new(1, -36, 0, 16), Position = UDim2.fromOffset(18, 146) })
-	label(window, { Text = "Right Shift  menu\nDelete  unload", TextColor3 = COLORS.dim, TextSize = 11, Size = UDim2.new(1, -36, 0, 30), Position = UDim2.fromOffset(18, 168) })
+	-- Tabs down the left side, and one page for each.
+	Gui.tabs = {}
+	for index, name in ipairs(TABS) do
+		local button = create("TextButton", { Name = name, Text = name, Font = Enum.Font.GothamMedium, TextSize = 13, TextColor3 = COLORS.dim, AutoButtonColor = false, BackgroundColor3 = COLORS.off, BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.fromOffset(SIDE_WIDTH - 28, 34), Position = UDim2.fromOffset(14, 68 + (index - 1) * 40) }, window)
+		corner(button, 8)
+
+		local page = create("Frame", { Name = name .. "Page", BackgroundTransparency = 1, Visible = false, Size = UDim2.new(1, -(SIDE_WIDTH + 40), 1, -96), Position = UDim2.fromOffset(SIDE_WIDTH + 20, 76) }, window)
+		label(page, { Text = name, Font = Enum.Font.GothamMedium, TextColor3 = COLORS.text, TextSize = 16, Size = UDim2.fromOffset(200, 24), Position = UDim2.fromOffset(0, -48) })
+		Gui.tabs[name] = { button = button, page = page }
+
+		connect(button.MouseButton1Click, function()
+			Gui.select(name)
+		end)
+	end
+
+	buildCard(Gui.tabs.Combat.page, "shove", "Shove M1", "Cuts an enemy's shove with an M1.", "[", 0, 0)
+	buildCard(Gui.tabs.Combat.page, "consec", "Consecutive Block", "Holds block through their punch string.", "]", 1, 0)
+	buildCard(Gui.tabs.Movement.page, "dash", "Side Dash Booster", "", ";", 0, 0, true)
+
+	Gui.stats = label(window, { Text = "", TextColor3 = COLORS.dim, TextSize = 11, TextYAlignment = Enum.TextYAlignment.Top, Size = UDim2.fromOffset(SIDE_WIDTH - 28, 48), Position = UDim2.fromOffset(18, WINDOW_HEIGHT - 120) })
+	label(window, { Text = "Right Shift  menu\nDelete  unload", TextColor3 = COLORS.dim, TextSize = 11, TextYAlignment = Enum.TextYAlignment.Top, Size = UDim2.fromOffset(SIDE_WIDTH - 28, 30), Position = UDim2.fromOffset(18, WINDOW_HEIGHT - 58) })
 
 	-- Drag by the header.
 	local dragging, dragStart, startPosition
@@ -892,6 +1117,7 @@ function Gui.build()
 		end
 	end)
 
+	Gui.select("Combat")
 	Gui.refresh(false)
 end
 
@@ -903,7 +1129,7 @@ function Gui.tick(now)
 	end
 
 	Gui.statsAt = now
-	Gui.stats.Text = string.format("shove %d   consecutive %d", Sophy.shoveCount, Sophy.consecCount)
+	Gui.stats.Text = string.format("shove  %d\nconsecutive  %d\nside dash  %d", Sophy.shoveCount, Sophy.consecCount, Sophy.dashCount)
 end
 
 ---Unload: let go of everything and remove the window.
@@ -915,6 +1141,7 @@ function Sophy.detach()
 	Sophy.dead = true
 	Shove.reset()
 	Consec.reset()
+	Dash.reset()
 	Block.reset()
 	Maid.clean()
 	for model in pairs(Enemies.byModel) do
@@ -940,6 +1167,8 @@ local function bindKeys()
 			Sophy.toggle("shove")
 		elseif key == CONSEC_KEY then
 			Sophy.toggle("consec")
+		elseif key == DASH_KEY then
+			Sophy.toggle("dash")
 		elseif key == PANIC_KEY then
 			Sophy.detach()
 		end
@@ -952,6 +1181,7 @@ local function onStep()
 	guard("sweep", Enemies.sweep, now)
 	guard("shove", Shove.step, now)
 	guard("consecutive", Consec.step, now)
+	guard("dash", Dash.step, now)
 	guard("hold", Block.update, now)
 	guard("window", Gui.tick, now)
 end
@@ -975,6 +1205,15 @@ local function initializeScript()
 	shared.Sophy = Sophy
 
 	task.spawn(Enemies.start)
+
+	connect(localPlayer.CharacterAdded, function(character)
+		Dash.attach(character)
+	end)
+
+	if localPlayer.Character then
+		task.spawn(Dash.attach, localPlayer.Character)
+	end
+
 	connect(runService.Heartbeat, onStep)
 end
 
