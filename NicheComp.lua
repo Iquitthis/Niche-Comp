@@ -22,7 +22,7 @@ local textService = game:GetService("TextService")
 local coreGui = game:GetService("CoreGui")
 
 -- Constants.
-local VERSION = "2.0"
+local VERSION = "2.1"
 local FOLDER = "Ward"
 local CONFIG_PATH = FOLDER .. "/client.json"
 local LOG_PATH = FOLDER .. "/log.jsonl"
@@ -84,7 +84,10 @@ local FALLBACK_HIT = 0.24
 
 -- What block answers: how far away a swing is answered, how far up or down, the width of the cone an enemy further than
 -- AIM_FREE must face us in, and the ping that is allowed into the lead.
-local REACH = 12
+local DASH_IDS = { [10480793962] = true, [10480796021] = true }
+local DASH_SPEED = 30
+local DASH_MAX_SPEED = 300
+local DASH_MEMORY = 0.7
 local VERTICAL = 12
 local AIM_FREE = 9
 local AIM_FAR = math.rad(135)
@@ -92,7 +95,7 @@ local PING_MAX = 0.1
 
 -- How block is held: the longest it is held without a break, the pause after it is let go, and the pause after it gave way
 -- to a click.
-local MAX_HOLD = 0.5
+local MAX_HOLD = 2
 local RECOVER = 0.05
 local YIELD = 0.12
 
@@ -178,9 +181,15 @@ end
 local M1Block = Client.add({
 	category = "Combat",
 	name = "M1 Block",
+	enabled = true,
 	options = {
 		{ key = "lead", label = "Lead: block up before the hit", kind = "slider", min = 20, max = 200, default = 100, unit = " ms" },
 		{ key = "tail", label = "Tail: block stays after the hit", kind = "slider", min = 10, max = 150, default = 50, unit = " ms" },
+		{ key = "through", label = "Hold through: block stays between hits", kind = "slider", min = 0, max = 400, default = 150, unit = " ms", format = function(value)
+			return value == 0 and "off" or value .. " ms"
+		end },
+		{ key = "reach", label = "Reach: how far a swing is answered", kind = "slider", min = 8, max = 24, default = 14, unit = " st" },
+		{ key = "dashReach", label = "Dash reach: extra after a dash", kind = "slider", min = 0, max = 16, default = 8, unit = " st" },
 		{ key = "commit", label = "Commit: no block after you attack", kind = "slider", min = 0, max = 600, default = 250, unit = " ms", format = function(value)
 			return value == 0 and "off" or value .. " ms"
 		end },
@@ -480,7 +489,7 @@ function Block.apply(now, wanted)
 		return
 	end
 
-	if wanted and not playerHolds and now >= Block.pausedUntil and now - Block.releasedAt >= RECOVER and not selfDown() and focused() then
+	if wanted and not wanted.linger and not playerHolds and now >= Block.pausedUntil and now - Block.releasedAt >= RECOVER and not selfDown() and focused() then
 		Block.press(now, wanted)
 	end
 end
@@ -549,7 +558,21 @@ function Swings.seen(record, track)
 		distance, toMe = flatOffset(record, root.Position)
 	end
 
-	Recorder.log("SWING", { e = record.model.Name, id = id, d = round(distance, 1), dot = round(aimDot(record, toMe), 2), hit = round(hit, 3), known = HIT_TIMES[id] ~= nil })
+	Recorder.log("SWING", { e = record.model.Name, id = id, d = round(distance, 1), dot = round(aimDot(record, toMe), 2), hit = round(hit, 3), known = HIT_TIMES[id] ~= nil, dash = record.dashAt ~= nil and now - record.dashAt < DASH_MEMORY })
+end
+
+---How far away a swing of this enemy is answered: wider right after he dashed, since a dash carries him in during the swing
+---(a side dash into an M1, or a hook). It is his state right now, not where he is going to be.
+---@param record table
+---@param now number
+---@return number
+function Swings.reach(record, now)
+	local reach = M1Block.values.reach
+	if record.dashAt and now - record.dashAt < DASH_MEMORY then
+		reach = reach + M1Block.values.dashReach
+	end
+
+	return reach
 end
 
 ---Why block should not be raised for a swing this frame, or nothing when it should.
@@ -560,7 +583,7 @@ end
 function Swings.judge(item, root, now)
 	local record = item.record
 	local distance, toMe = flatOffset(record, root.Position)
-	if distance > REACH then
+	if distance > Swings.reach(record, now) then
 		return "range"
 	end
 
@@ -568,7 +591,8 @@ function Swings.judge(item, root, now)
 		return "level"
 	end
 
-	if distance > AIM_FREE and math.acos(math.clamp(aimDot(record, toMe), -1, 1)) > AIM_FAR then
+	local dashed = record.dashAt and now - record.dashAt < DASH_MEMORY
+	if distance > AIM_FREE and not dashed and math.acos(math.clamp(aimDot(record, toMe), -1, 1)) > AIM_FAR then
 		return "aim"
 	end
 
@@ -609,6 +633,8 @@ function Swings.step(now)
 		if gone or feint or now >= item.hitAt + tail then
 			if gone or feint then
 				Recorder.log("END", { id = item.id, why = gone and "cancelled" or "feint" })
+			else
+				Swings.lastEnd = { record = record, id = item.id, at = now }
 			end
 
 			table.remove(Swings.list, index)
@@ -626,6 +652,15 @@ function Swings.step(now)
 					wanted = item
 				end
 			end
+		end
+	end
+
+	-- Between the hits of a string block is kept up for a moment, as long as the enemy who swung is still in reach.
+	if not wanted and active and Block.holding then
+		local last = Swings.lastEnd
+		local through = M1Block.values.through / 1000
+		if last and through > 0 and now - last.at < through and last.record.alive and last.record.root.Parent and not swingCancelled(last.record) and Swings.judge(last, root, now) == nil then
+			wanted = { id = last.id, hitAt = now, linger = true }
 		end
 	end
 
@@ -667,8 +702,34 @@ function Enemies.onTrack(record, track)
 		return
 	end
 
-	if SWING_IDS[animationNumber(track)] then
+	local id = animationNumber(track)
+	if DASH_IDS[id] then
+		record.dashAt = os.clock()
+	elseif SWING_IDS[id] then
 		Swings.seen(record, track)
+	end
+end
+
+---Follow how fast each enemy moves across the ground: one that moves fast has dashed, and for a moment what he can reach is
+---wider.
+---@param now number
+function Enemies.track(now)
+	if not Client.present(M1Block) then
+		return
+	end
+
+	for _, record in pairs(Enemies.byModel) do
+		if record.ready and record.alive and record.root.Parent then
+			local position = record.root.Position
+			local last, lastAt = record.lastPos, record.lastAt
+			record.lastPos, record.lastAt = position, now
+			if last and now - lastAt > 0.001 and now - lastAt < 0.25 then
+				local speed = ((position - last) * FLAT).Magnitude / (now - lastAt)
+				if speed >= DASH_SPEED and speed < DASH_MAX_SPEED then
+					record.dashAt = now
+				end
+			end
+		end
 	end
 end
 
@@ -1414,6 +1475,7 @@ end
 ---One frame of work. Block is decided last, from what the swings say.
 local function onStep()
 	local now = os.clock()
+	guard("track", Enemies.track, now)
 	guard("sweep", Enemies.sweep, now)
 	local success, wanted = pcall(Swings.step, now)
 	if not success then
