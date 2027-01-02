@@ -17,7 +17,7 @@ local statsService = game:GetService("Stats")
 local coreGui = game:GetService("CoreGui")
 
 -- Constants.
-local VERSION = "1.4"
+local VERSION = "1.9"
 local FOLDER = "Sophy"
 local CONFIG_PATH = FOLDER .. "/config.json"
 local BRAIN_PATH = FOLDER .. "/brain.json"
@@ -149,12 +149,15 @@ local VISION_YELLOW = Color3.fromRGB(245, 205, 75)
 local VISION_RED = Color3.fromRGB(240, 95, 95)
 local VISION_BLUE = Color3.fromRGB(115, 175, 255)
 local VISION_ORANGE = Color3.fromRGB(245, 155, 65)
+local VISION_CYAN = Color3.fromRGB(90, 200, 235)
+local TONES = { good = "5ae17d", warn = "f5cd4b", bad = "f05f5f", info = "b8b8c4" }
 -- Learning dashes: an animation an enemy plays that is followed by a fast, sustained run across the ground is a dash, and
 -- the way it runs against the way the dasher faces says which kind. The speed that counts, how long it must last, how
 -- much of the motion must lie along the facing (front or back) or across it (side), the votes kept for each animation,
 -- the votes before it is taken in and the share of them that must agree, the share under which it is given up again, and
 -- how long one play is watched.
-local MOVE_SPEED = 30
+local MOVE_SPEED = 26
+local MOVE_TELEPORT = 300
 local MOVE_SUSTAIN = 0.06
 local MOVE_ALIGN = 0.6
 local MOVE_VOTES = 8
@@ -170,7 +173,12 @@ local MOVE_MAX_WATCHED = 24
 -- toward us and the way it faces, the shortest and longest block is held, the renewal of a hold while the dasher keeps
 -- moving, the speed under which the dash is over, and the pause before the same enemy can start another.
 local FRONT_RANGE = 25
-local FRONT_SPEED = 35
+local FRONT_SPEED = 30
+local SIDE_RANGE = 20
+local SIDE_CLOSING = 0.2
+local SIDE_AWAY = -0.3
+local SIDE_MIN = 0.15
+local SIDE_MAX = 0.8
 local FRONT_END_SPEED = 20
 local FRONT_CLOSING = 0.75
 local FRONT_FACING = 0.6
@@ -180,6 +188,59 @@ local FRONT_MAX = 1.2
 local FRONT_RENEW = 0.12
 local FRONT_COOLDOWN = 0.6
 local FRONT_SLACK = 0.05
+-- Sharper learning: a sample this far (in animation seconds) from the animation's own median, once it has enough samples of
+-- its own, is a hit credited to the wrong swing and is left out; every animation also keeps a lead and a tail of its own,
+-- of which the shared ones take only a part; and the speed that counts as a dash follows the dashes that were seen.
+local BRAIN_OUTLIER = 0.08
+local BRAIN_OUTLIER_MIN = 4
+local BRAIN_ID_BIAS_MAX = 0.06
+local BRAIN_GLOBAL_SHARE = 0.5
+local BRAIN_CONFIDENT = 8
+local MOVE_FLOOR_MIN = 16
+local MOVE_FLOOR_MAX = 40
+local MOVE_FLOOR_SHARE = 0.6
+local MOVE_SPEEDS = 16
+local BRAIN_LIST_LINES = 15
+-- Reading the fight. Aim: block is not held for a swing that is aimed somewhere else, once enough hits have shown how an enemy
+-- faces when its swings do land (from as near as AIM_FREE it is always held for). Pierce: an animation that keeps landing
+-- through block that was up in time while we faced it is not blockable, and is not held for (every PIERCE_PROBE-th swing
+-- is blocked anyway, to find out if it still is). Bait: an enemy who cancels many of his swings gets block later.
+local AIM_KEEP = 20
+local AIM_MIN = 8
+local AIM_SLACK = 0.1
+local AIM_FREE = 9
+local PIERCE_KEEP = 6
+local PIERCE_MIN = 3
+local PIERCE_SHARE = 0.75
+local PIERCE_DOUBT = 0.5
+local PIERCE_FACED = 0.3
+local PIERCE_PROBE = 5
+local BAIT_MIN = 6
+local BAIT_RATE = 0.3
+local BAIT_LEAD_CUT = 0.5
+local BAIT_KEEP = 30
+-- Consecutive Block reads only what is in front of it this frame, nothing ahead of us or the enemy: a string is blocked
+-- from the first frame it is seen and for as long as the enemy is within reach right now, so walking into a string that
+-- is already going blocks it the frame we are in reach. The reach starts at CONSEC_RANGE; a string that hits us from
+-- outside it widens it (by how far out it hit, plus a pad, up to a limit) and every string that is blocked clean gives a
+-- little back. Block is let go of once the enemy is CONSEC_RELEASE past the reach. An enemy on another level (further up or down than CONSEC_VERTICAL) is not in reach. A string that
+-- outruns its length by CONSEC_CAP is let go of whatever the track says.
+local CONSEC_BONUS_MAX = 4
+local CONSEC_BONUS_PAD = 0.4
+local CONSEC_BONUS_BACK = 0.05
+local CONSEC_VERTICAL = 12
+local CONSEC_CAP = 1.5
+local CONSEC_RELEASE = 2.5
+-- Front dash training: while M1 Block is on (and the brain is learning) front dashes are blocked too, so the brain can see
+-- how each one goes. How long after a blocked dash an enemy's hit still counts as caused by it, how near he must be, how
+-- much the hold grows when one lands (up to a limit) and how much it gives back when none does, and how many blocked dashes
+-- it takes before training is done and Front Dash Block has what it needs.
+local FRONT_AFTER = 0.4
+local FRONT_HURT_RANGE = 14
+local FRONT_SLACK_STEP = 0.02
+local FRONT_SLACK_BACK = 0.004
+local FRONT_SLACK_MAX = 0.15
+local FRONT_GRAD = 8
 local BRAIN_PRIORITIES = {
 	[Enum.AnimationPriority.Action] = true,
 	[Enum.AnimationPriority.Action2] = true,
@@ -189,11 +250,11 @@ local BRAIN_PRIORITIES = {
 
 -- The window.
 local WINDOW_WIDTH = 600
-local WINDOW_HEIGHT = 380
+local WINDOW_HEIGHT = 480
 local SIDE_WIDTH = 160
 local CARD_WIDTH = 190
 local CARD_HEIGHT = 112
-local TABS = { "Combat", "Movement", "Vision" }
+local TABS = { "Combat", "Movement", "Vision", "Brain" }
 
 -- Shove M1: how far away a shove is answered, how near an enemy may be without having to face us, the least the
 -- enemy must face us (the cosine of the angle) beyond that, how long before the same enemy is answered again, how long
@@ -253,7 +314,7 @@ local COLORS = {
 
 -- State.
 local localPlayer = playersService.LocalPlayer
-local Sophy = { settings = { shove = false, consec = false, dash = false, dashScale = 1.4, block = false, learn = true, vision = false, front = false }, blockCount = 0, shoveCount = 0, consecCount = 0, dashCount = 0, frontCount = 0, dead = false }
+local Sophy = { settings = { shove = false, consec = false, dash = false, dashScale = 1.4, block = false, learn = true, vision = false, front = false, train = true, rings = true }, blockCount = 0, shoveCount = 0, consecCount = 0, dashCount = 0, frontCount = 0, dead = false }
 local Maid = { tasks = {} }
 local Enemies = { byModel = {}, sweepAt = 0 }
 local Block = { holding = false, holds = {}, pausedUntil = 0 }
@@ -262,11 +323,14 @@ local Shove = { list = {}, again = {} }
 local Consec = { list = {} }
 local Dash = {}
 local Swings = { list = {} }
-local Brain = { samples = {}, damages = {}, found = {}, rejected = {}, extra = {}, dashes = {}, dashVotes = {}, dashTimes = {}, recent = {}, hits = 0, promoted = 0, adapted = 0, leadBias = 0, tailBias = 0, rangeBonus = 0, dirty = false, saveAt = 0 }
+local Brain = { samples = {}, damages = {}, found = {}, rejected = {}, extra = {}, idLead = {}, idTail = {}, aimDots = {}, consecBonus = 0, frontSlack = 0, frontBlocks = 0, outcomes = {}, unblockable = {}, probes = {}, baits = {}, dashSpeeds = {}, outliers = 0, dashes = {}, dashVotes = {}, dashTimes = {}, recent = {}, hits = 0, promoted = 0, adapted = 0, leadBias = 0, tailBias = 0, rangeBonus = 0, dirty = false, saveAt = 0 }
+local dashBroken
 local Moves = { list = {} }
-local Front = { list = {} }
+local Front = { list = {}, recent = {} }
 local Vision = { tags = {}, events = {}, textAt = 0 }
-local Gui = { rows = {}, tabs = {}, statsAt = 0 }
+local Keys = { shove = SHOVE_KEY, consec = CONSEC_KEY, block = BLOCK_TOGGLE_KEY, learn = LEARN_KEY, front = FRONT_KEY, train = Enum.KeyCode.Comma, vision = VISION_KEY, rings = false, dash = DASH_KEY }
+local KEY_FEATURES = { "shove", "consec", "block", "learn", "front", "train", "vision", "rings", "dash" }
+local Gui = { rows = {}, tabs = {}, chips = {}, statsAt = 0 }
 local Config = {}
 local warned = {}
 local pingAt, pingValue = -1, 0
@@ -729,15 +793,21 @@ function Consec.seen(record, track)
 	local now = os.clock()
 	local speed = track.Speed > 0 and track.Speed or 1
 	local length = track.Length > 0 and track.Length or CONSEC_FALLBACK
-	table.insert(Consec.list, { record = record, track = track, holding = false, endsAt = began + length / speed, ping = pingLead(now) })
+	table.insert(Consec.list, { record = record, track = track, holding = false, began = began, endsAt = began + length / speed * CONSEC_CAP + 0.2, ping = pingLead(now) })
 
 	-- Judged on the spot, so block goes up on the frame the string is seen.
 	Consec.step(now)
 	Block.update(now)
 end
 
----Block the strings that are meant for us in reach, and finish the ones that are over. The hold is renewed every
----frame instead of held open, so nothing can leave block stuck down.
+---How far from an enemy a string of his can hit us right now.
+---@return number
+local function consecReach()
+	return CONSEC_RANGE + (Sophy.settings.learn and Brain.consecBonus or 0)
+end
+
+---Block the strings that are in reach, and finish the ones that are over. The hold is renewed every frame instead of
+---held open, so nothing can leave block stuck down.
 ---@param now number
 function Consec.step(now)
 	if not Sophy.settings.consec then
@@ -753,29 +823,78 @@ function Consec.step(now)
 		return
 	end
 
+	local reach = consecReach()
 	for index = #Consec.list, 1, -1 do
 		local item = Consec.list[index]
 		local record, track = item.record, item.track
-		local over = not track.IsPlaying or now >= item.endsAt - CONSEC_LEAD
-		local dead = not record.alive or not record.root.Parent or selfDown() or swingCancelled(record)
-		if dead or over then
+		local finished = not track.IsPlaying or (track.Length > 0 and track.TimePosition >= track.Length - CONSEC_LEAD)
+		local dead = not record.alive or not record.root.Parent or selfDown() or swingCancelled(record) or now >= item.endsAt
+		if dead or finished then
+			if finished and not dead and item.engaged and not item.hurt and Sophy.settings.learn then
+				Brain.consecBonus = math.max(0, Brain.consecBonus - CONSEC_BONUS_BACK)
+				Brain.dirty = true
+			end
+
 			Block.cut(item)
 			table.remove(Consec.list, index)
 		else
 			local distance, toMe = flatOffset(record, root.Position)
+			item.distance = distance
 			if item.holding then
-				if distance > CONSEC_RANGE + RELEASE_PAST then
+				if distance > reach + CONSEC_RELEASE then
 					item.holding = false
 					Block.cut(item)
 				else
 					Block.hold(item, RENEW + item.ping, now)
 				end
-			elseif distance <= CONSEC_RANGE and meantForUs(record, toMe, distance) and answerable(record) and focused() then
+			elseif distance <= reach and math.abs(record.root.Position.Y - root.Position.Y) <= CONSEC_VERTICAL and meantForUs(record, toMe, distance) and answerable(record) and focused() then
 				item.holding = true
+				item.engaged = true
 				Sophy.consecCount += 1
 				Block.hold(item, RENEW + item.ping, now)
 			end
 		end
+	end
+end
+
+---We lost health while a string was going: if block was not up and the enemy was further out than the reach, it hit from
+---outside it, and the reach grows to where it hit.
+---@param drop number
+---@param now number
+function Consec.hurt(drop, now)
+	if not Sophy.settings.consec or not Sophy.settings.learn or drop < BRAIN_MIN_DAMAGE or #Consec.list == 0 then
+		return
+	end
+
+	local root = getRoot()
+	if not root then
+		return
+	end
+
+	local nearest
+	for _, item in ipairs(Consec.list) do
+		local record = item.record
+		if record.alive and record.root.Parent then
+			local distance = flatOffset(record, root.Position)
+			if not nearest or distance < nearest.distance then
+				nearest = { item = item, distance = distance }
+			end
+		end
+	end
+
+	if not nearest or Block.holding then
+		return
+	end
+
+	nearest.item.hurt = true
+	local reach = consecReach()
+	if nearest.distance > reach and nearest.distance <= CONSEC_RANGE + CONSEC_BONUS_MAX + 2 then
+		Brain.consecBonus = math.min(CONSEC_BONUS_MAX, nearest.distance - CONSEC_RANGE + CONSEC_BONUS_PAD)
+		Brain.adapted = Brain.adapted + 1
+		Brain.dirty = true
+		Vision.log(string.format("string hit from %.1f studs, reach now %.1f", nearest.distance, consecReach()))
+	else
+		Vision.log(string.format("string hit at %.1f studs with block down (reach %.1f)", nearest.distance, reach))
 	end
 end
 
@@ -803,8 +922,8 @@ function Enemies.onTrack(record, track)
 		Consec.seen(record, track)
 	elseif Brain.dashes[id] then
 		guard("moves", Moves.known, record, track, id)
-		if Brain.dashes[id] == "front" then
-			guard("front", Front.seen, record, track, id)
+		if Brain.dashes[id] == "front" or Brain.dashes[id] == "side" then
+			guard("front", Front.seen, record, track, id, Brain.dashes[id])
 		end
 	elseif SWING_IDS[id] or Brain.found[id] then
 		Swings.seen(record, track)
@@ -947,16 +1066,17 @@ function Swings.seen(record, track)
 	end
 
 	local hit, margin = Brain.estimate(id)
-	local leadBias = Sophy.settings.learn and Brain.leadBias or 0
-	local tailBias = Sophy.settings.learn and Brain.tailBias or 0
-	local lead, tail = SWING_LEAD + margin + leadBias, SWING_TAIL + margin + tailBias
+	local leadBias = Sophy.settings.learn and Brain.leadBias + (Brain.idLead[id] or 0) or 0
+	local tailBias = Sophy.settings.learn and Brain.tailBias + (Brain.idTail[id] or 0) or 0
+	local baitScale = Sophy.settings.learn and Brain.baitScale(record.model.Name) or 1
+	local lead, tail = SWING_LEAD * baitScale + margin + leadBias, SWING_TAIL + margin + tailBias
 	local hitAt = began + hit / speed
 	local now = os.clock()
 	if now > hitAt + tail then
 		return
 	end
 
-	local item = { record = record, track = track, id = id, began = began, hitAt = hitAt, lead = lead, tail = tail, ping = pingLead(now), holding = false }
+	local item = { record = record, track = track, id = id, began = began, hitAt = hitAt, lead = lead, tail = tail, ping = pingLead(now), holding = false, name = record.model.Name, skip = Sophy.settings.learn and Brain.skipping(id) or false }
 	if entry then
 		entry.item = item
 	end
@@ -970,13 +1090,18 @@ end
 ---@param item table
 ---@param now number
 ---@param cancelled boolean
-function Swings.finish(item, now, cancelled)
+---@param feinted boolean? the enemy stopped the swing himself
+function Swings.finish(item, now, cancelled, feinted)
 	if item.holding and not item.releasedAt then
 		item.releasedAt = now
 	end
 
 	if not cancelled and item.pressedAt and not item.hit and Sophy.settings.learn then
 		Brain.clean(item)
+	end
+
+	if Sophy.settings.learn and item.name and (feinted or (not cancelled and now >= item.hitAt + item.tail)) then
+		Brain.bait(item.name, feinted == true)
 	end
 end
 
@@ -1003,13 +1128,17 @@ function Swings.step(now)
 		local record = item.record
 		local endsAt = item.hitAt + item.tail
 		local cancelled = not record.alive or not record.root.Parent or selfDown() or swingCancelled(record)
-		if cancelled or now >= endsAt or (not item.track.IsPlaying and now < item.hitAt - item.tail) then
-			Swings.finish(item, now, cancelled)
+		local feinted = not cancelled and not item.track.IsPlaying and now < item.hitAt - item.tail
+		if cancelled or now >= endsAt or feinted then
+			Swings.finish(item, now, cancelled, feinted)
 			Block.cut(item)
 			table.remove(Swings.list, index)
 		elseif now >= item.hitAt - item.lead - item.ping then
-			local distance = flatOffset(record, root.Position)
-			if distance <= range and answerable(record) and focused() then
+			local distance, toMe = flatOffset(record, root.Position)
+			local look = record.root.CFrame.LookVector * FLAT
+			item.dot = (look.Magnitude > 0.01 and toMe.Magnitude > 0.01) and look.Unit:Dot(toMe.Unit) or 1
+			local aimed = Brain.aimOk(item.dot, distance)
+			if distance <= range and aimed and not item.skip and answerable(record) and focused() then
 				if not item.holding then
 					item.holding = true
 					item.pressedAt = item.pressedAt or now
@@ -1018,7 +1147,7 @@ function Swings.step(now)
 
 				Block.hold(item, math.max(endsAt - now, 0.02), now)
 			else
-				item.failed = distance > range and "range" or "state"
+				item.failed = (distance > range and "range") or (item.skip and "skip") or (not aimed and "aim") or "state"
 				if item.holding then
 					item.holding = false
 					item.releasedAt = now
@@ -1097,6 +1226,200 @@ function Brain.estimate(id)
 	return median(list), margin
 end
 
+---Whether block should be held for a swing at this angle: not when the enemy faces well away from us, as far as the hits
+---that landed have shown how they face.
+---@param dot number? how much the enemy faces us, 1 straight at us, -1 away
+---@param distance number
+---@return boolean
+function Brain.aimOk(dot, distance)
+	if not Sophy.settings.learn or not dot or distance <= AIM_FREE or #Brain.aimDots < AIM_MIN then
+		return true
+	end
+
+	local low = math.huge
+	for _, value in ipairs(Brain.aimDots) do
+		low = math.min(low, value)
+	end
+
+	return dot >= low - AIM_SLACK
+end
+
+---How an enemy faced us when his swing landed.
+---@param dot number
+function Brain.addAim(dot)
+	table.insert(Brain.aimDots, math.floor(dot * 100 + 0.5) / 100)
+	if #Brain.aimDots > AIM_KEEP then
+		table.remove(Brain.aimDots, 1)
+	end
+
+	Brain.dirty = true
+end
+
+---Whether we are turned toward an enemy, which is when block covers a swing of his.
+---@param record table
+---@return boolean
+function Brain.faced(record)
+	local root = getRoot()
+	if not root or not record.root.Parent then
+		return false
+	end
+
+	local look = root.CFrame.LookVector * FLAT
+	local toEnemy = (record.root.Position - root.Position) * FLAT
+	return look.Magnitude > 0.01 and toEnemy.Magnitude > 0.01 and look.Unit:Dot(toEnemy.Unit) >= PIERCE_FACED
+end
+
+---A swing of an animation met block that was up in time: it went through, or it was stopped.
+---@param id number
+---@param result string "pierce" or "block"
+function Brain.outcome(id, result)
+	local list = Brain.outcomes[id] or {}
+	Brain.outcomes[id] = list
+	table.insert(list, result)
+	if #list > PIERCE_KEEP then
+		table.remove(list, 1)
+	end
+
+	local pierced = 0
+	for _, value in ipairs(list) do
+		if value == "pierce" then
+			pierced = pierced + 1
+		end
+	end
+
+	local share = pierced / #list
+	if not Brain.unblockable[id] and #list >= PIERCE_MIN and share >= PIERCE_SHARE then
+		Brain.unblockable[id] = true
+		Vision.log(string.format("%d goes through block, not holding for it", id))
+	elseif Brain.unblockable[id] and share < PIERCE_DOUBT then
+		Brain.unblockable[id] = nil
+		Vision.log(string.format("%d can be blocked again", id))
+	end
+
+	Brain.dirty = true
+end
+
+---Whether a swing of this animation is let go by: it goes through block, and every few swings it is blocked anyway to see.
+---@param id number?
+---@return boolean
+function Brain.skipping(id)
+	if not id or not Brain.unblockable[id] then
+		return false
+	end
+
+	local count = (Brain.probes[id] or 0) + 1
+	Brain.probes[id] = count
+	return count % PIERCE_PROBE ~= 0
+end
+
+---An enemy's swing ended: he stopped it himself or it ran its course.
+---@param name string
+---@param feinted boolean
+function Brain.bait(name, feinted)
+	local entry = Brain.baits[name] or { n = 0, c = 0 }
+	Brain.baits[name] = entry
+	entry.n = entry.n + 1
+	entry.c = entry.c + (feinted and 1 or 0)
+	if entry.n > BAIT_KEEP then
+		entry.n, entry.c = entry.n / 2, entry.c / 2
+	end
+
+	Brain.dirty = true
+end
+
+---How much of the usual lead block gets against this enemy: less when he is known to cancel his swings.
+---@param name string
+---@return number
+function Brain.baitScale(name)
+	local entry = Brain.baits[name]
+	if not entry or entry.n < BAIT_MIN then
+		return 1
+	end
+
+	local rate = entry.c / entry.n
+	return rate >= BAIT_RATE and 1 - BAIT_LEAD_CUT * rate or 1
+end
+
+---How sure the brain is of an animation's timing, 0 to 1: more samples that agree mean more, a measured time counts as some.
+---@param id number?
+---@return number
+function Brain.confidence(id)
+	local list = id and Brain.samples[id]
+	local count = (list and #list or 0) + (id and HIT_TIMES[id] and BRAIN_PRIOR or 0)
+	local spread = list and #list > 1 and spreadOf(list) or 0
+	return math.min(1, count / BRAIN_CONFIDENT) * (1 - math.min(1, spread / 0.15) * 0.5)
+end
+
+---What the brain holds, as lines of text for the Brain page.
+---@return string
+function Brain.report()
+	local rows = {}
+	local ids = {}
+	for id in pairs(Brain.samples) do
+		ids[id] = true
+	end
+
+	for id in pairs(HIT_TIMES) do
+		ids[id] = true
+	end
+
+	for id in pairs(Brain.dashes) do
+		ids[id] = true
+	end
+
+	for id in pairs(ids) do
+		local list = Brain.samples[id]
+		local kind = Brain.dashes[id]
+		local line
+		if kind then
+			local duration = Moves.duration(id)
+			line = string.format("%d  %s dash  %d votes%s", id, kind, Brain.dashVotes[id] and #Brain.dashVotes[id] or 0, duration and string.format("  %d ms", duration * 1000) or "")
+		else
+			local hit, margin = Brain.estimate(id)
+			line = string.format("%d  M1  n%d  hit %d ms  +-%d  c%d%%%s", id, list and #list or 0, hit * 1000, margin * 1000, Brain.confidence(id) * 100, Brain.found[id] and "  new" or "") .. (Brain.unblockable[id] and "  UNBLOCKABLE" or "")
+		end
+
+		table.insert(rows, { line = line, weight = (list and #list or 0) + (kind and 100 or 0) })
+	end
+
+	table.sort(rows, function(a, b)
+		return a.weight > b.weight
+	end)
+
+	local lines = { string.format("%d animations   %d odd samples left out", #rows, Brain.outliers), string.format("front dash training %d/%d   hold +%d ms   string reach +%.1f", math.min(Brain.frontBlocks, FRONT_GRAD), FRONT_GRAD, Brain.frontSlack * 1000, Brain.consecBonus) }
+	for name, entry in pairs(Brain.baits) do
+		if entry.n >= BAIT_MIN and entry.c / entry.n >= BAIT_RATE then
+			table.insert(lines, string.format("%s cancels %d%% of his swings", name, entry.c / entry.n * 100))
+		end
+	end
+
+	table.insert(lines, "")
+	for index = 1, math.min(#rows, BRAIN_LIST_LINES) do
+		table.insert(lines, rows[index].line)
+	end
+
+	return table.concat(lines, "\n")
+end
+
+---Forget everything that was learned, and start again from the measured times.
+function Brain.forget()
+	for _, name in ipairs({ "samples", "damages", "found", "rejected", "extra", "idLead", "idTail", "dashes", "dashVotes", "dashTimes", "aimDots", "outcomes", "unblockable", "probes", "baits" }) do
+		table.clear(Brain[name])
+	end
+
+	table.clear(Brain.dashSpeeds)
+	table.clear(Brain.recent)
+	Brain.leadBias, Brain.tailBias, Brain.rangeBonus, Brain.consecBonus = 0, 0, 0, 0
+	Brain.frontSlack, Brain.frontBlocks = 0, 0
+	Brain.hits, Brain.promoted, Brain.adapted, Brain.outliers = 0, 0, 0, 0
+	for id in pairs(DASH_IDS) do
+		Brain.dashes[id] = "side"
+	end
+
+	Brain.save()
+	Vision.log("brain forgotten")
+end
+
 ---Remember a swing that has just started.
 ---@param record table
 ---@param track AnimationTrack
@@ -1153,6 +1476,13 @@ end
 ---@param age number how old the swing was, in animation seconds, when the damage came
 ---@param damage number
 function Brain.add(id, age, damage)
+	local own = Brain.samples[id]
+	if own and #own >= BRAIN_OUTLIER_MIN and (SWING_IDS[id] or Brain.found[id]) and math.abs(age - median(own)) > BRAIN_OUTLIER then
+		Brain.outliers = Brain.outliers + 1
+		Vision.log(string.format("left out an odd sample for %d", id))
+		return
+	end
+
 	local list = Brain.samples[id] or {}
 	local damages = Brain.damages[id] or {}
 	Brain.samples[id], Brain.damages[id] = list, damages
@@ -1240,6 +1570,10 @@ function Brain.timing(entry, now)
 	end
 
 	item.hit = true
+	if item.dot and Sophy.settings.learn then
+		Brain.addAim(item.dot)
+	end
+
 	if not item.pressedAt then
 		Vision.log(string.format("hit %d: no press (%s)", entry.id, item.failed or "not armed"))
 		if item.failed == "range" then
@@ -1254,13 +1588,21 @@ function Brain.timing(entry, now)
 	local released = item.releasedAt and item.releasedAt < now
 	if released then
 		Vision.log(string.format("hit %d: block dropped early, tail +", entry.id))
-		Brain.tailBias = math.min(BRAIN_BIAS_MAX, Brain.tailBias + BRAIN_BIAS_STEP)
+		Brain.tailBias = math.min(BRAIN_BIAS_MAX, Brain.tailBias + BRAIN_BIAS_STEP * BRAIN_GLOBAL_SHARE)
+		Brain.idTail[entry.id] = math.min(BRAIN_ID_BIAS_MAX, (Brain.idTail[entry.id] or 0) + BRAIN_BIAS_STEP)
 	elseif now - item.pressedAt < BRAIN_PRESS_MIN then
 		Vision.log(string.format("hit %d: block late (%d ms up), lead +", entry.id, (now - item.pressedAt) * 1000))
-		Brain.leadBias = math.min(BRAIN_BIAS_MAX, Brain.leadBias + BRAIN_BIAS_STEP)
+		Brain.leadBias = math.min(BRAIN_BIAS_MAX, Brain.leadBias + BRAIN_BIAS_STEP * BRAIN_GLOBAL_SHARE)
+		Brain.idLead[entry.id] = math.min(BRAIN_ID_BIAS_MAX, (Brain.idLead[entry.id] or 0) + BRAIN_BIAS_STEP)
 	else
-		-- Block was up long enough and still took it: facing or stun, not timing.
-		Vision.log(string.format("hit %d: block was up %d ms, facing or stun", entry.id, (now - item.pressedAt) * 1000))
+		-- Block was up long enough and still took it: not timing. Facing us, it went through block.
+		if Brain.faced(entry.record) then
+			Brain.outcome(entry.id, "pierce")
+			Vision.log(string.format("hit %d: went through block (%d ms up, faced)", entry.id, (now - item.pressedAt) * 1000))
+		else
+			Vision.log(string.format("hit %d: block was up %d ms, not facing it", entry.id, (now - item.pressedAt) * 1000))
+		end
+
 		return
 	end
 
@@ -1272,12 +1614,24 @@ end
 ---A swing ended with block up and nothing landed: give some room back, so the window does not stay wide for good.
 ---@param item table
 function Brain.clean(item)
+	if item.id then
+		Brain.outcome(item.id, "block")
+	end
+
 	Vision.log(string.format("blocked %s clean, eased back", tostring(item.id)))
 	Brain.leadBias = math.max(0, Brain.leadBias - BRAIN_BIAS_BACK)
 	Brain.tailBias = math.max(0, Brain.tailBias - BRAIN_BIAS_BACK)
 	Brain.rangeBonus = math.max(0, Brain.rangeBonus - BRAIN_RANGE_BACK)
 	if item.id and Brain.extra[item.id] then
 		Brain.extra[item.id] = math.max(0, Brain.extra[item.id] - BRAIN_EXTRA_BACK)
+	end
+
+	if item.id and Brain.idLead[item.id] then
+		Brain.idLead[item.id] = math.max(0, Brain.idLead[item.id] - BRAIN_BIAS_BACK)
+	end
+
+	if item.id and Brain.idTail[item.id] then
+		Brain.idTail[item.id] = math.max(0, Brain.idTail[item.id] - BRAIN_BIAS_BACK)
 	end
 
 	Brain.dirty = true
@@ -1302,6 +1656,8 @@ function Brain.attach(character)
 		last = health
 		if drop > 0 then
 			guard("brain", Brain.hit, drop, os.clock())
+			guard("consec", Consec.hurt, drop, os.clock())
+			guard("front", Front.hurt, drop, os.clock())
 		end
 	end))
 end
@@ -1324,7 +1680,7 @@ function Brain.load()
 		end
 	end
 
-	for _, name in ipairs({ "leadBias", "tailBias", "rangeBonus" }) do
+	for _, name in ipairs({ "leadBias", "tailBias", "rangeBonus", "consecBonus", "frontSlack", "frontBlocks" }) do
 		if type(data[name]) == "number" then
 			Brain[name] = data[name]
 		end
@@ -1341,6 +1697,49 @@ function Brain.load()
 		local id = tonumber(key)
 		if id and (kind == "front" or kind == "side" or kind == "back") then
 			Brain.dashes[id] = kind
+		end
+	end
+
+	for _, value in ipairs(type(data.aimDots) == "table" and data.aimDots or {}) do
+		if type(value) == "number" then
+			table.insert(Brain.aimDots, value)
+		end
+	end
+
+	for _, key in ipairs(type(data.unblockable) == "table" and data.unblockable or {}) do
+		local id = tonumber(key)
+		if id then
+			Brain.unblockable[id] = true
+		end
+	end
+
+	for key, list in pairs(type(data.outcomes) == "table" and data.outcomes or {}) do
+		local id = tonumber(key)
+		if id and type(list) == "table" then
+			Brain.outcomes[id] = list
+		end
+	end
+
+	for name, entry in pairs(type(data.baits) == "table" and data.baits or {}) do
+		if type(entry) == "table" and type(entry.n) == "number" and type(entry.c) == "number" then
+			Brain.baits[name] = { n = entry.n, c = entry.c }
+		end
+	end
+
+	for _, name in ipairs({ "idLead", "idTail" }) do
+		for key, value in pairs(type(data[name]) == "table" and data[name] or {}) do
+			local id = tonumber(key)
+			if id and type(value) == "number" then
+				Brain[name][id] = value
+			end
+		end
+	end
+
+	if type(data.dashSpeeds) == "table" then
+		for _, value in ipairs(data.dashSpeeds) do
+			if type(value) == "number" then
+				table.insert(Brain.dashSpeeds, value)
+			end
 		end
 	end
 
@@ -1364,7 +1763,24 @@ end
 ---Write what was learned.
 function Brain.save()
 	local samples, damages, found, extra = {}, {}, {}, {}
-	local dashes, dashVotes, dashTimes = {}, {}, {}
+	local unblockable, outcomes = {}, {}
+	for id in pairs(Brain.unblockable) do
+		table.insert(unblockable, tostring(id))
+	end
+
+	for id, list in pairs(Brain.outcomes) do
+		outcomes[tostring(id)] = list
+	end
+
+	local dashes, dashVotes, dashTimes, idLead, idTail = {}, {}, {}, {}, {}
+	for id, value in pairs(Brain.idLead) do
+		idLead[tostring(id)] = value
+	end
+
+	for id, value in pairs(Brain.idTail) do
+		idTail[tostring(id)] = value
+	end
+
 	for id, kind in pairs(Brain.dashes) do
 		dashes[tostring(id)] = kind
 	end
@@ -1395,7 +1811,7 @@ function Brain.save()
 			makefolder(FOLDER)
 		end
 
-		writefile(BRAIN_PATH, httpService:JSONEncode({ samples = samples, damages = damages, found = found, extra = extra, leadBias = Brain.leadBias, tailBias = Brain.tailBias, rangeBonus = Brain.rangeBonus, dashes = dashes, dashVotes = dashVotes, dashTimes = dashTimes }))
+		writefile(BRAIN_PATH, httpService:JSONEncode({ samples = samples, damages = damages, found = found, extra = extra, leadBias = Brain.leadBias, tailBias = Brain.tailBias, rangeBonus = Brain.rangeBonus, consecBonus = Brain.consecBonus, frontSlack = Brain.frontSlack, frontBlocks = Brain.frontBlocks, dashes = dashes, dashVotes = dashVotes, dashTimes = dashTimes, idLead = idLead, idTail = idTail, dashSpeeds = Brain.dashSpeeds, aimDots = Brain.aimDots, unblockable = unblockable, outcomes = outcomes, baits = Brain.baits }))
 	end)
 end
 
@@ -1406,6 +1822,42 @@ function Brain.step(now)
 		Brain.saveAt = now
 		Brain.dirty = false
 		Brain.save()
+	end
+end
+
+---The way an enemy moves across the ground, taken from where it was a frame ago as well as from what the game reports
+---(an enemy that another player owns does not always report its speed), whichever is the faster.
+---@param record table
+---@return Vector3
+local function flatVelocity(record)
+	local reported = record.root.AssemblyLinearVelocity * FLAT
+	local measured = record.vel
+	if measured and measured.Magnitude > reported.Magnitude then
+		return measured
+	end
+
+	return reported
+end
+
+---Measure how each enemy has moved since the last frame.
+---@param now number
+function Enemies.track(now)
+	for _, record in pairs(Enemies.byModel) do
+		if record.ready and record.alive and record.root.Parent then
+			local position = record.root.Position
+			local last, lastAt = record.lastPos, record.lastAt
+			record.lastPos, record.lastAt = position, now
+			if last and now - lastAt > 0.001 and now - lastAt < 0.25 then
+				local velocity = (position - last) * FLAT / (now - lastAt)
+				if velocity.Magnitude < MOVE_TELEPORT then
+					record.vel = record.vel and record.vel:Lerp(velocity, 0.7) or velocity
+				else
+					record.vel = nil
+				end
+			else
+				record.vel = nil
+			end
+		end
 	end
 end
 
@@ -1433,7 +1885,13 @@ end
 ---@param id number
 ---@param kind string
 ---@param duration number
-function Moves.vote(id, kind, duration)
+---@param peak number the fastest the dasher ran
+function Moves.vote(id, kind, duration, peak)
+	table.insert(Brain.dashSpeeds, math.floor(peak + 0.5))
+	if #Brain.dashSpeeds > MOVE_SPEEDS then
+		table.remove(Brain.dashSpeeds, 1)
+	end
+
 	local votes = Brain.dashVotes[id] or {}
 	local times = Brain.dashTimes[id] or {}
 	Brain.dashVotes[id], Brain.dashTimes[id] = votes, times
@@ -1465,6 +1923,18 @@ function Moves.vote(id, kind, duration)
 	end
 end
 
+---The speed from which a run counts as a dash: what the dashes seen so far say, or the given start until there are enough.
+---@param default number
+---@return number
+function Moves.floor(default)
+	local list = Brain.dashSpeeds
+	if #list < MOVE_MIN_VOTES then
+		return default
+	end
+
+	return math.clamp(median(list) * MOVE_FLOOR_SHARE, MOVE_FLOOR_MIN, MOVE_FLOOR_MAX)
+end
+
 ---How long a known dash lasts, from what has been measured.
 ---@param id number
 ---@return number?
@@ -1487,7 +1957,7 @@ function Moves.watch(record, track, id)
 	end
 
 	local root = getRoot()
-	if not root or flatOffset(record, root.Position) > MOVE_RANGE or swingCancelled(record) then
+	if not root or flatOffset(record, root.Position) > MOVE_RANGE or dashBroken(record) then
 		return
 	end
 
@@ -1511,7 +1981,7 @@ function Moves.known(record, track, id)
 	end
 
 	record.lastMove = { id = id, at = began, known = true, kind = Brain.dashes[id] }
-	if Sophy.settings.learn and #Moves.list < MOVE_MAX_WATCHED and not swingCancelled(record) then
+	if Sophy.settings.learn and #Moves.list < MOVE_MAX_WATCHED and not dashBroken(record) then
 		table.insert(Moves.list, { record = record, id = id, track = track, began = began, peak = 0, fast = 0 })
 	end
 end
@@ -1524,13 +1994,13 @@ function Moves.step(now)
 		local record = watch.record
 		local age = now - watch.began
 		local done = false
-		if not record.alive or not record.root.Parent or swingCancelled(record) or (watch.id and Brain.rejected[watch.id]) then
+		if not record.alive or not record.root.Parent or dashBroken(record) or (watch.id and Brain.rejected[watch.id]) then
 			-- Knocked about: the speed is not the animation's.
 			table.remove(Moves.list, index)
 		else
-			local velocity = record.root.AssemblyLinearVelocity * FLAT
+			local velocity = flatVelocity(record)
 			local speed = velocity.Magnitude
-			if speed >= MOVE_SPEED then
+			if speed >= Moves.floor(MOVE_SPEED) then
 				local look = record.root.CFrame.LookVector * FLAT
 				local right = record.root.CFrame.RightVector * FLAT
 				if look.Magnitude > 0.01 and right.Magnitude > 0.01 then
@@ -1559,7 +2029,7 @@ function Moves.step(now)
 					end
 
 					if kind then
-						Moves.vote(watch.id, kind, watch.lastFast - watch.began)
+						Moves.vote(watch.id, kind, watch.lastFast - watch.began, watch.peak)
 					end
 				end
 			end
@@ -1567,27 +2037,37 @@ function Moves.step(now)
 	end
 end
 
--- Front Dash Block. Its own feature with its own key, and it does not depend on M1 block. Block goes up the frame an enemy
--- dashes straight at us and is let go when the dash is over. A dash is told by its animation once the brain knows that
--- animation as a front dash; before that, by the way the enemy moves.
+-- Dashes at us. A front dash is Front Dash Block's, with its own switch and key. A side dash that comes at us is M1 Block's:
+-- block goes up the frame it starts and is let go when the dash is over. A dash is told by its animation once the brain
+-- knows that animation, and before that by the way the enemy moves.
 
----How an enemy moves across the ground right now: its speed, how much of it is toward us, and how much of it is the way it
----faces.
+---Whether a dasher has been knocked about, which makes its speed nothing of the dash's.
+---@param record table
+---@return boolean
+function dashBroken(record)
+	local model = record.model
+	return model:FindFirstChild("Ragdoll") ~= nil or model:FindFirstChild("BeingLaunched") ~= nil
+end
+
+---How an enemy moves across the ground right now: its speed, how much of it is toward us, how much of it is the way it
+---faces, how far away it is, and how much of it lies across the way it faces.
 ---@param record table
 ---@param myPos Vector3
----@return number speed, number closing, number facing, number distance
+---@return number speed, number closing, number facing, number distance, number across
 function Front.motion(record, myPos)
 	local distance, toMe = flatOffset(record, myPos)
-	local velocity = record.root.AssemblyLinearVelocity * FLAT
+	local velocity = flatVelocity(record)
 	local speed = velocity.Magnitude
 	if distance < 0.01 or speed < 0.01 then
-		return 0, 0, 0, distance
+		return 0, 0, 0, distance, 0
 	end
 
 	local direction = velocity.Unit
 	local look = record.root.CFrame.LookVector * FLAT
+	local right = record.root.CFrame.RightVector * FLAT
 	local facing = look.Magnitude > 0.01 and direction:Dot(look.Unit) or 0
-	return speed, direction:Dot(toMe.Unit), facing, distance
+	local across = right.Magnitude > 0.01 and math.abs(direction:Dot(right.Unit)) or 0
+	return speed, direction:Dot(toMe.Unit), facing, distance, across
 end
 
 ---Whether a dash of this enemy is already followed.
@@ -1603,16 +2083,36 @@ function Front.followed(record)
 	return false
 end
 
+---Whether front dashes are being blocked to be learned: M1 Block is on and the brain has not yet seen enough of them.
+---@return boolean
+function Front.training()
+	return Sophy.settings.train and Sophy.settings.block and Sophy.settings.learn and Brain.frontBlocks < FRONT_GRAD
+end
+
+---Whether a kind of dash is switched on to be blocked.
+---@param kind string
+---@return boolean
+function Front.wanted(kind)
+	if kind == "front" then
+		return Sophy.settings.front or Front.training()
+	end
+
+	return kind == "side" and Sophy.settings.block
+end
+
 ---Block goes up now, and stays up for the dash: as long as it was measured to last once that is known, otherwise for as
 ---long as the dasher keeps moving.
 ---@param record table
 ---@param id number?
+---@param kind string
 ---@param now number
-function Front.start(record, id, now)
-	local item = { record = record, id = id, startedAt = now, ping = pingLead(now) }
+function Front.start(record, id, kind, now)
+	local item = { record = record, id = id, kind = kind, startedAt = now, ping = pingLead(now), train = not Sophy.settings.front, slack = kind == "front" and Brain.frontSlack or 0 }
 	local measured = id and Moves.duration(id)
+	local least, most = kind == "side" and SIDE_MIN or FRONT_MIN, kind == "side" and SIDE_MAX or FRONT_MAX
+	item.least, item.most = least, most
 	if measured then
-		item.holdFor = math.clamp(measured + FRONT_SLACK, FRONT_MIN, FRONT_MAX)
+		item.holdFor = math.clamp(measured + FRONT_SLACK + item.slack, least, most)
 		Block.hold(item, item.holdFor, now)
 	else
 		Block.hold(item, FRONT_RENEW + item.ping, now)
@@ -1620,15 +2120,16 @@ function Front.start(record, id, now)
 
 	table.insert(Front.list, item)
 	Sophy.frontCount = Sophy.frontCount + 1
-	Vision.log(string.format("front dash block: %s", record.model.Name))
+	Vision.log(string.format("%s dash block: %s", kind, record.model.Name))
 end
 
----A known front dash played: block it if it is aimed at us.
+---A known dash played: block it at once if it is coming at us.
 ---@param record table
 ---@param track AnimationTrack
 ---@param id number
-function Front.seen(record, track, id)
-	if not Sophy.settings.front or not record.ready or not record.alive then
+---@param kind string
+function Front.seen(record, track, id, kind)
+	if not Front.wanted(kind) or not record.ready or not record.alive then
 		return
 	end
 
@@ -1639,22 +2140,30 @@ function Front.seen(record, track, id)
 
 	local now = os.clock()
 	local root = getRoot()
-	if not root or not focused() or Front.followed(record) or (record.frontAt and now - record.frontAt < FRONT_COOLDOWN) or not answerable(record) or swingCancelled(record) then
+	if not root or not focused() or Front.followed(record) or (record.frontAt and now - record.frontAt < FRONT_COOLDOWN) or not answerable(record) or dashBroken(record) then
 		return
 	end
 
 	local distance, toMe = flatOffset(record, root.Position)
+	if kind == "side" then
+		if distance <= SIDE_RANGE then
+			Front.start(record, id, kind, now)
+		end
+
+		return
+	end
+
 	local look = record.root.CFrame.LookVector * FLAT
 	local aimed = distance > 0.01 and look.Magnitude > 0.01 and look.Unit:Dot(toMe.Unit) or 0
 	if distance <= FRONT_RANGE and aimed >= FRONT_AIMED then
-		Front.start(record, id, now)
+		Front.start(record, id, kind, now)
 	end
 end
 
 ---Follow the dashes being blocked, and find the ones that no animation told of.
 ---@param now number
 function Front.step(now)
-	if not Sophy.settings.front then
+	if not (Sophy.settings.front or Sophy.settings.block) then
 		if #Front.list > 0 then
 			Front.reset()
 		end
@@ -1667,11 +2176,18 @@ function Front.step(now)
 		return
 	end
 
+	for index = #Front.recent, 1, -1 do
+		if now - Front.recent[index].at > FRONT_AFTER then
+			Front.resolve(Front.recent[index])
+			table.remove(Front.recent, index)
+		end
+	end
+
 	for index = #Front.list, 1, -1 do
 		local item = Front.list[index]
 		local record = item.record
 		local finished = false
-		if not record.alive or not record.root.Parent or selfDown() or swingCancelled(record) then
+		if not record.alive or not record.root.Parent or selfDown() or dashBroken(record) then
 			Block.cut(item)
 			finished = true
 		else
@@ -1684,15 +2200,24 @@ function Front.step(now)
 					item.movingAt = now
 				end
 
-				finished = age >= FRONT_MAX or (age >= FRONT_MIN and now - (item.movingAt or item.startedAt) > 0.05)
+				finished = age >= item.most or (age >= item.least and now - (item.movingAt or item.startedAt) > 0.05 + item.slack)
 				if not finished then
 					Block.hold(item, FRONT_RENEW + item.ping, now)
 				end
 			end
 
+			-- A side dash that turns out to be leaving is let go of.
+			if not finished and item.kind == "side" and age >= 0.1 then
+				local speed, closing = Front.motion(record, root.Position)
+				finished = speed >= FRONT_END_SPEED and closing < SIDE_AWAY
+			end
+
 			if finished then
 				Block.cut(item)
 				record.frontAt = now
+				if item.kind == "front" then
+					table.insert(Front.recent, { record = record, at = now })
+				end
 			end
 		end
 
@@ -1707,10 +2232,56 @@ function Front.step(now)
 
 	for _, record in pairs(Enemies.byModel) do
 		if record.ready and record.alive and record.root.Parent and (not record.frontAt or now - record.frontAt >= FRONT_COOLDOWN) and not Front.followed(record) then
-			local speed, closing, facing, distance = Front.motion(record, root.Position)
-			if speed >= FRONT_SPEED and closing >= FRONT_CLOSING and facing >= FRONT_FACING and distance <= FRONT_RANGE and answerable(record) and not swingCancelled(record) then
-				Front.start(record, nil, now)
+			local speed, closing, facing, distance, across = Front.motion(record, root.Position)
+			local kind
+			if speed >= Moves.floor(FRONT_SPEED) and closing >= FRONT_CLOSING and facing >= FRONT_FACING and distance <= FRONT_RANGE then
+				kind = "front"
+			elseif speed >= Moves.floor(MOVE_SPEED) and closing >= SIDE_CLOSING and across >= MOVE_ALIGN and distance <= SIDE_RANGE then
+				kind = "side"
 			end
+
+			if kind and Front.wanted(kind) and answerable(record) and not dashBroken(record) then
+				Front.start(record, nil, kind, now)
+			end
+		end
+	end
+end
+
+---A blocked front dash has gone by without a hit, or with one: the hold is lengthened or eased back, and it counts toward the
+---training.
+---@param entry table
+function Front.resolve(entry)
+	Brain.frontBlocks = Brain.frontBlocks + 1
+	if not entry.hurt then
+		Brain.frontSlack = math.max(0, Brain.frontSlack - FRONT_SLACK_BACK)
+	end
+
+	Brain.dirty = true
+	if Brain.frontBlocks == FRONT_GRAD then
+		Vision.log("front dash trained: Front Dash Block is ready", "good")
+	end
+end
+
+---We lost health: a hit soon after a blocked front dash means block was let go too soon.
+---@param drop number
+---@param now number
+function Front.hurt(drop, now)
+	if drop < BRAIN_MIN_DAMAGE or not Sophy.settings.learn then
+		return
+	end
+
+	local root = getRoot()
+	if not root then
+		return
+	end
+
+	for _, entry in ipairs(Front.recent) do
+		if not entry.hurt and now - entry.at <= FRONT_AFTER and entry.record.root.Parent and flatOffset(entry.record, root.Position) <= FRONT_HURT_RANGE then
+			entry.hurt = true
+			Brain.frontSlack = math.min(FRONT_SLACK_MAX, Brain.frontSlack + FRONT_SLACK_STEP)
+			Brain.adapted = Brain.adapted + 1
+			Brain.dirty = true
+			Vision.log(string.format("hit %d ms after the front dash block, hold longer", (now - entry.at) * 1000))
 		end
 	end
 end
@@ -1722,6 +2293,7 @@ function Front.reset()
 	end
 
 	table.clear(Front.list)
+	table.clear(Front.recent)
 end
 
 ---Follow the local character's animator for side dashes.
@@ -1880,7 +2452,7 @@ function Config.load()
 	end)
 
 	if success and type(data) == "table" then
-		for _, key in ipairs({ "shove", "consec", "dash", "block", "learn", "vision", "front" }) do
+		for _, key in ipairs({ "shove", "consec", "dash", "block", "learn", "vision", "front", "train", "rings" }) do
 			if type(data[key]) == "boolean" then
 				Sophy.settings[key] = data[key]
 			end
@@ -1888,6 +2460,22 @@ function Config.load()
 
 		if type(data.dashScale) == "number" then
 			Sophy.settings.dashScale = math.clamp(math.floor(data.dashScale * 20 + 0.5) / 20, 1, 2)
+		end
+
+		for name, keyName in pairs(type(data.keys) == "table" and data.keys or {}) do
+			if type(keyName) == "string" and table.find(KEY_FEATURES, name) then
+				if keyName == "None" then
+					Keys[name] = false
+				else
+					local found, code = pcall(function()
+						return Enum.KeyCode[keyName]
+					end)
+
+					if found and code then
+						Keys[name] = code
+					end
+				end
+			end
 		end
 	end
 end
@@ -1899,7 +2487,13 @@ function Config.save()
 			makefolder(FOLDER)
 		end
 
-		writefile(CONFIG_PATH, httpService:JSONEncode(Sophy.settings))
+		local data = table.clone(Sophy.settings)
+		data.keys = {}
+		for name, code in pairs(Keys) do
+			data.keys[name] = code and code.Name or "None"
+		end
+
+		writefile(CONFIG_PATH, httpService:JSONEncode(data))
 	end)
 end
 
@@ -1953,6 +2547,60 @@ function Sophy.toggle(name)
 	Gui.refresh(true)
 end
 
+---How a key is written on a card.
+---@param code EnumItem|boolean
+---@return string
+local function keyDisplay(code)
+	if not code then
+		return "none"
+	end
+
+	local short = { LeftBracket = "[", RightBracket = "]", Quote = "'", BackSlash = "\\", Slash = "/", Period = ".", Comma = ",", Semicolon = ";", Equals = "=", Minus = "-", Backquote = "`" }
+	return short[code.Name] or code.Name
+end
+
+---Draw the keys on the cards as they are bound.
+function Gui.keysRefresh()
+	for name, chip in pairs(Gui.chips) do
+		chip.Text = "key  " .. keyDisplay(Keys[name]) .. (Gui.listening == name and "   press a key" or "")
+		chip.TextColor3 = Gui.listening == name and COLORS.text or COLORS.dim
+	end
+end
+
+---Wait for the next key to bind to a feature. Escape keeps the old one, Backspace clears it.
+---@param name string
+function Gui.listen(name)
+	Gui.listening = Gui.listening ~= name and name or nil
+	Gui.keysRefresh()
+end
+
+---Take the key that is pressed as the new key of the feature that waits for one.
+---@param code EnumItem
+---@return boolean used
+function Gui.bind(code)
+	local name = Gui.listening
+	if not name or code == Enum.KeyCode.Unknown then
+		return false
+	end
+
+	Gui.listening = nil
+	if code == Enum.KeyCode.Backspace then
+		Keys[name] = false
+	elseif code ~= Enum.KeyCode.Escape and code ~= MENU_KEY and code ~= PANIC_KEY then
+		for other, bound in pairs(Keys) do
+			if other ~= name and bound == code then
+				Keys[other] = false
+			end
+		end
+
+		Keys[name] = code
+	end
+
+	Gui.keysRefresh()
+	Config.save()
+	return true
+end
+
 ---A card in the grid: a name, what it does, its key and a switch. The card may carry a slider.
 ---@param page Frame
 ---@param name string
@@ -1968,7 +2616,6 @@ local function buildCard(page, name, title, text, keyText, column, line, slider)
 	create("UIStroke", { Color = COLORS.line, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, card)
 
 	label(card, { Text = title, Font = Enum.Font.GothamMedium, TextColor3 = COLORS.text, TextSize = 14, Size = UDim2.new(1, -80, 0, 20), Position = UDim2.fromOffset(14, 12) })
-	label(card, { Text = "key  " .. keyText, TextColor3 = COLORS.dim, TextSize = 11, Size = UDim2.new(1, -80, 0, 14), Position = UDim2.fromOffset(14, 32) })
 
 	local pill = create("Frame", { Size = UDim2.fromOffset(40, 22), Position = UDim2.new(1, -54, 0, 14), BackgroundColor3 = COLORS.off, BorderSizePixel = 0 }, card)
 	corner(pill, 11)
@@ -1981,6 +2628,13 @@ local function buildCard(page, name, title, text, keyText, column, line, slider)
 	end)
 
 	Gui.rows[name] = { pill = pill, knob = knob }
+
+	-- Above the card's own button, so that a click on the key rebinds it instead of switching the feature.
+	local chip = create("TextButton", { Text = "", Font = Enum.Font.Gotham, TextColor3 = COLORS.dim, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left, AutoButtonColor = false, BackgroundTransparency = 1, Size = UDim2.new(1, -80, 0, 16), Position = UDim2.fromOffset(14, 31) }, card)
+	Gui.chips[name] = chip
+	connect(chip.MouseButton1Click, function()
+		Gui.listen(name)
+	end)
 
 	if not slider then
 		label(card, { Text = text, TextColor3 = COLORS.dim, TextSize = 11, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, Size = UDim2.new(1, -28, 0, 32), Position = UDim2.fromOffset(14, 60) })
@@ -2103,12 +2757,14 @@ function Gui.build()
 	buildCard(Gui.tabs.Combat.page, "consec", "Consecutive Block", "Holds block through their punch string.", "]", 1, 0)
 	buildCard(Gui.tabs.Combat.page, "block", "M1 Block", "Blocks enemy M1s as they land.", "'", 0, 1)
 	buildCard(Gui.tabs.Combat.page, "learn", "Brain", "Learns when M1s land and adapts block as you play.", "\\", 1, 1)
+	buildCard(Gui.tabs.Combat.page, "front", "Front Dash Block", "Blocks a front dash coming at you.", "/", 0, 2)
+	buildCard(Gui.tabs.Combat.page, "train", "Front Training", "Blocks front dashes with M1 Block on, to learn them.", ",", 1, 2)
 	buildCard(Gui.tabs.Vision.page, "vision", "Vision", "Shows what the brain sees on your game screen.", ".", 0, 0)
-	buildCard(Gui.tabs.Movement.page, "front", "Front Dash Block", "Blocks a dash coming straight at you. Learns dashes as it plays.", "/", 1, 0)
+	buildCard(Gui.tabs.Vision.page, "rings", "Reach rings", "Draws how far block reaches around you.", "", 1, 0)
 	buildCard(Gui.tabs.Movement.page, "dash", "Side Dash Booster", "", ";", 0, 0, true)
 
-	Gui.stats = label(window, { Text = "", TextColor3 = COLORS.dim, TextSize = 11, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, Size = UDim2.fromOffset(SIDE_WIDTH - 28, 140), Position = UDim2.fromOffset(18, WINDOW_HEIGHT - 212) })
-	label(window, { Text = "Right Shift  menu\nDelete  unload", TextColor3 = COLORS.dim, TextSize = 11, TextYAlignment = Enum.TextYAlignment.Top, Size = UDim2.fromOffset(SIDE_WIDTH - 28, 30), Position = UDim2.fromOffset(18, WINDOW_HEIGHT - 58) })
+	Gui.stats = label(window, { Text = "", TextColor3 = COLORS.dim, TextSize = 11, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, Size = UDim2.fromOffset(SIDE_WIDTH - 28, 130), Position = UDim2.fromOffset(18, WINDOW_HEIGHT - 212) })
+	label(window, { Text = "Right Shift  menu\nDelete  unload\nclick a key to rebind", TextColor3 = COLORS.dim, TextSize = 11, TextYAlignment = Enum.TextYAlignment.Top, Size = UDim2.fromOffset(SIDE_WIDTH - 28, 46), Position = UDim2.fromOffset(18, WINDOW_HEIGHT - 70) })
 
 	-- Drag by the header.
 	local dragging, dragStart, startPosition
@@ -2131,14 +2787,61 @@ function Gui.build()
 		end
 	end)
 
+	local brainPage = Gui.tabs.Brain.page
+	Gui.brainText = label(brainPage, { Text = "", Font = Enum.Font.Code, TextColor3 = COLORS.text, TextSize = 11, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, Size = UDim2.new(1, 0, 1, -44), Position = UDim2.fromOffset(0, 0) })
+	local forget = create("TextButton", { Text = "Forget everything", Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = COLORS.text, AutoButtonColor = false, BackgroundColor3 = COLORS.off, BorderSizePixel = 0, Size = UDim2.fromOffset(150, 30), Position = UDim2.new(0, 0, 1, -34) }, brainPage)
+	corner(forget, 8)
+	connect(forget.MouseButton1Click, function()
+		Brain.forget()
+	end)
+
+	Gui.keysRefresh()
 	Gui.select("Combat")
 	Gui.refresh(false)
 end
 
----Write a line in the event list on the screen.
+---How an event reads: as good news, a warning, a hit we took, or just information.
 ---@param text string
-function Vision.log(text)
-	table.insert(Vision.events, { text = text, at = os.clock() })
+---@return string
+local function toneOf(text)
+	if string.find(text, "^hit ") or string.find(text, "no block") then
+		return "bad"
+	end
+
+	if string.find(text, "^learned") or string.find(text, "clean") or string.find(text, "dash block") or string.find(text, "trained") or string.find(text, "blocked again") then
+		return "good"
+	end
+
+	if string.find(text, "^string hit") or string.find(text, "left out") or string.find(text, "^dropped") or string.find(text, "unsure") or string.find(text, "goes through") then
+		return "warn"
+	end
+
+	return "info"
+end
+
+---Flash the edges of the screen for a moment.
+---@param color Color3
+function Vision.flash(color)
+	local frame = Vision.flashFrame
+	if not frame or not Sophy.settings.vision then
+		return
+	end
+
+	frame.BackgroundColor3 = color
+	frame.BackgroundTransparency = 0.82
+	tweenService:Create(frame, TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 1 }):Play()
+end
+
+---Write a line in the event list on the screen. A hit we took flashes the screen red.
+---@param text string
+---@param tone string?
+function Vision.log(text, tone)
+	tone = tone or toneOf(text)
+	if tone == "bad" then
+		Vision.flash(VISION_RED)
+	end
+
+	table.insert(Vision.events, { text = text, at = os.clock(), tone = tone })
 	while #Vision.events > VISION_EVENTS do
 		table.remove(Vision.events, 1)
 	end
@@ -2157,9 +2860,52 @@ function Vision.build()
 
 	Maid.give(screen)
 	Vision.screen = screen
-	Vision.panel = create("TextLabel", { Name = "Panel", Text = "", Font = Enum.Font.Code, TextSize = 13, TextColor3 = Color3.fromRGB(232, 232, 238), TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, BackgroundColor3 = Color3.fromRGB(12, 12, 16), BackgroundTransparency = 0.35, BorderSizePixel = 0, Size = UDim2.fromOffset(330, 166), Position = UDim2.fromOffset(12, 12) }, screen)
+	Vision.panel = create("TextLabel", { Name = "Panel", Text = "", Font = Enum.Font.Code, TextSize = 13, TextColor3 = Color3.fromRGB(232, 232, 238), TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, BackgroundColor3 = Color3.fromRGB(12, 12, 16), BackgroundTransparency = 0.35, BorderSizePixel = 0, Size = UDim2.fromOffset(370, 214), Position = UDim2.fromOffset(12, 12), RichText = true }, screen)
 	corner(Vision.panel, 8)
-	create("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingTop = UDim.new(0, 6) }, Vision.panel)
+	create("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingTop = UDim.new(0, 8) }, Vision.panel)
+
+	Vision.flashFrame = create("Frame", { Name = "Flash", Size = UDim2.fromScale(1, 1), BackgroundColor3 = VISION_RED, BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 0, Active = false }, screen)
+
+	-- The reach rings lie on the ground around us. If they cannot be made here, the overlay goes without them.
+	pcall(function()
+		local folder = Instance.new("Folder")
+		folder.Name = "SophyRings"
+		folder.Parent = (gethui and gethui()) or coreGui
+		Maid.give(folder)
+
+		local function ring()
+			local adornment = Instance.new("CylinderHandleAdornment")
+			adornment.Height = 0.06
+			adornment.Transparency = 0.45
+			adornment.AlwaysOnTop = true
+			adornment.ZIndex = 1
+			adornment.Visible = false
+			adornment.CFrame = CFrame.new(0, -2.9, 0) * CFrame.Angles(math.rad(90), 0, 0)
+			adornment.Parent = folder
+			return adornment
+		end
+
+		Vision.rings = { block = ring(), consec = ring() }
+	end)
+end
+
+---Show one reach ring, or hide it.
+---@param adornment Instance?
+---@param root BasePart?
+---@param radius number
+---@param color Color3
+function Vision.ring(adornment, root, radius, color)
+	if not adornment then
+		return
+	end
+
+	adornment.Visible = root ~= nil
+	if root then
+		adornment.Adornee = root
+		adornment.Radius = radius
+		adornment.InnerRadius = math.max(radius - 0.25, 0)
+		adornment.Color3 = color
+	end
 end
 
 ---The tag that follows one enemy: two lines of text and a bar of the swing's time.
@@ -2188,6 +2934,19 @@ end
 ---@param now number
 ---@return table? view
 function Vision.view(record, now)
+	for _, item in ipairs(Consec.list) do
+		if item.record == record then
+			local status, color = "in reach, waiting", VISION_YELLOW
+			if item.holding then
+				status, color = "BLOCKING", VISION_GREEN
+			elseif item.distance and item.distance > consecReach() then
+				status, color = string.format("out of reach (%.1f)", item.distance), VISION_RED
+			end
+
+			return { kind = "STRING", id = CONSEC_ID, began = item.began, hitAt = item.endsAt, from = item.began, to = item.endsAt, status = status, color = color, lead = 0, tail = 0 }
+		end
+	end
+
 	for _, item in ipairs(Swings.list) do
 		if item.record == record then
 			local status, color = "waiting", VISION_YELLOW
@@ -2199,7 +2958,7 @@ function Vision.view(record, now)
 				status, color = "armed", VISION_YELLOW
 			end
 
-			return { kind = "M1", id = item.id, began = item.began, hitAt = item.hitAt, from = item.hitAt - item.lead - item.ping, to = item.hitAt + item.tail, status = status, color = color, lead = item.lead, tail = item.tail }
+			return { kind = "M1", conf = Brain.confidence(item.id), id = item.id, began = item.began, hitAt = item.hitAt, from = item.hitAt - item.lead - item.ping, to = item.hitAt + item.tail, status = status, color = color, lead = item.lead, tail = item.tail }
 		end
 	end
 
@@ -2218,7 +2977,9 @@ function Vision.view(record, now)
 			local text = kind and string.upper(kind) .. " DASH" or "DASH?"
 			local status = "learning"
 			if kind == "front" then
-				status = Sophy.settings.front and "front block on" or "front block off"
+				status = Sophy.settings.front and "front block on" or (Front.training() and "front training" or "front block off")
+			elseif kind == "side" then
+				status = Sophy.settings.block and "side block on" or "side block off"
 			elseif kind then
 				status = "ignored"
 			end
@@ -2232,7 +2993,7 @@ function Vision.view(record, now)
 	local hit, margin = Brain.estimate(newest.id)
 	local hitAt = newest.began + hit / newest.speed
 	local known = SWING_IDS[newest.id] or Brain.found[newest.id]
-	return { kind = known and "M1" or "???", id = newest.id, began = newest.began, hitAt = hitAt, from = hitAt - margin, to = hitAt + margin, status = known and "block off" or "learning", color = known and VISION_BLUE or VISION_ORANGE, lead = margin, tail = margin }
+	return { kind = known and "M1" or "???", conf = Brain.confidence(newest.id), id = newest.id, began = newest.began, hitAt = hitAt, from = hitAt - margin, to = hitAt + margin, status = known and "block off" or "learning", color = known and VISION_BLUE or VISION_ORANGE, lead = margin, tail = margin }
 end
 
 ---Draw one frame of the overlay.
@@ -2244,13 +3005,27 @@ function Vision.step(now)
 
 	local on = Sophy.settings.vision
 	Vision.screen.Enabled = on
-	if not on then
-		return
-	end
-
 	local camera = workspace.CurrentCamera
 	local root = getRoot()
-	if not camera or not root then
+
+	-- The rings around us: how far M1 block and the strings reach, green while block is held.
+	local rings = Vision.rings
+	if rings then
+		local drawn = on and Sophy.settings.rings and root
+		local blocking, stringing = false, false
+		for _, item in ipairs(Swings.list) do
+			blocking = blocking or item.holding
+		end
+
+		for _, item in ipairs(Consec.list) do
+			stringing = stringing or item.holding
+		end
+
+		Vision.ring(rings.block, drawn and Sophy.settings.block and root or nil, SWING_RANGE + (Sophy.settings.learn and Brain.rangeBonus or 0), blocking and VISION_GREEN or VISION_CYAN)
+		Vision.ring(rings.consec, drawn and Sophy.settings.consec and root or nil, consecReach(), stringing and VISION_GREEN or VISION_YELLOW)
+	end
+
+	if not on or not camera or not root then
 		return
 	end
 
@@ -2261,7 +3036,9 @@ function Vision.step(now)
 		end
 	end
 
+	-- Read every enemy first, so the one whose swing lands next can be told from the others.
 	local range = SWING_RANGE + (Sophy.settings.learn and Brain.rangeBonus or 0)
+	local shown, threat = {}, nil
 	for _, record in pairs(Enemies.byModel) do
 		if record.ready and record.alive and record.root.Parent then
 			local distance = flatOffset(record, root.Position)
@@ -2270,29 +3047,43 @@ function Vision.step(now)
 			if distance > VISION_RANGE or position.Z <= 0 then
 				tag.frame.Visible = false
 			else
-				local view = Vision.view(record, now)
-				tag.frame.Visible = true
-				tag.frame.Position = UDim2.fromOffset(position.X - (VISION_BAR + 20) / 2, position.Y - 50)
-				tag.bar.Visible = view ~= nil
-				if not view then
-					tag.text.Text = string.format("%.0f st", distance)
-					tag.text.TextColor3 = COLORS.dim
-				else
-					local total = math.max(view.to, view.hitAt) + 0.15 - view.began
-					local function at(time)
-						return math.clamp((time - view.began) / total, 0, 1)
-					end
-
-					local reach = distance <= range and "in reach" or "OUT of reach"
-					tag.text.Text = string.format("%s %d  %.0f st  %s\n%s  t %.2f  hit %.2f  -%d +%d ms", view.kind, view.id, distance, reach, view.status, now - view.began, view.hitAt - view.began, view.lead * 1000, view.tail * 1000)
-					tag.text.TextColor3 = view.color
-					tag.window.BackgroundColor3 = view.color
-					tag.window.Position = UDim2.fromScale(at(view.from), 0)
-					tag.window.Size = UDim2.fromScale(math.max(at(view.to) - at(view.from), 0.01), 1)
-					tag.hit.Position = UDim2.new(at(view.hitAt), -1, -0.25, 0)
-					tag.cursor.Position = UDim2.new(at(now), -1, -0.25, 0)
+				local entry = { record = record, tag = tag, position = position, distance = distance, view = Vision.view(record, now) }
+				table.insert(shown, entry)
+				local view = entry.view
+				if view and view.kind ~= "???" and view.status ~= "block off" and view.status ~= "ignored" and view.hitAt - now >= -0.15 and (not threat or view.hitAt < threat.view.hitAt) then
+					threat = entry
 				end
 			end
+		end
+	end
+
+	for _, entry in ipairs(shown) do
+		local tag, view, distance = entry.tag, entry.view, entry.distance
+		local first = entry == threat
+		tag.frame.Visible = true
+		tag.frame.Position = UDim2.fromOffset(entry.position.X - (VISION_BAR + 20) / 2, entry.position.Y - 50)
+		tag.bar.Visible = view ~= nil
+		tag.text.TextSize = first and 14 or 12
+		tag.text.TextTransparency = view and (first and 0 or 0.3) or 0.5
+		tag.text.TextStrokeTransparency = first and 0.1 or 0.55
+		tag.bar.BackgroundTransparency = first and 0.05 or 0.5
+		if not view then
+			tag.text.Text = string.format("%.0f st  %.0f/s", distance, flatVelocity(entry.record).Magnitude)
+			tag.text.TextColor3 = COLORS.dim
+		else
+			local total = math.max(view.to, view.hitAt) + 0.15 - view.began
+			local function at(time)
+				return math.clamp((time - view.began) / total, 0, 1)
+			end
+
+			local reach = distance <= range and "in reach" or "OUT of reach"
+			tag.text.Text = string.format("%s%s %d%s  %.0f st  %s\n%s  t %.2f  hit %.2f  -%d +%d ms", first and "> " or "", view.kind, view.id, view.conf and string.format("  c%d%%", view.conf * 100) or "", distance, reach, view.status, now - view.began, view.hitAt - view.began, view.lead * 1000, view.tail * 1000)
+			tag.text.TextColor3 = view.color
+			tag.window.BackgroundColor3 = view.color
+			tag.window.Position = UDim2.fromScale(at(view.from), 0)
+			tag.window.Size = UDim2.fromScale(math.max(at(view.to) - at(view.from), 0.01), 1)
+			tag.hit.Position = UDim2.new(at(view.hitAt), -1, -0.25, 0)
+			tag.cursor.Position = UDim2.new(at(now), -1, -0.25, 0)
 		end
 	end
 
@@ -2315,17 +3106,27 @@ function Vision.step(now)
 		dashesKnown = dashesKnown + 1
 	end
 
+	local function chip(name, label)
+		return string.format('<font color="#%s">%s</font>', Sophy.settings[name] and TONES.good or "6b6b78", label)
+	end
+
+	local upcoming = "none"
+	if threat then
+		upcoming = string.format("%s  %s %d  in %d ms  %s", threat.record.model.Name, threat.view.kind, threat.view.id, math.max(threat.view.hitAt - now, 0) * 1000, threat.view.status)
+	end
+
 	local lines = {
-		string.format("SOPHY VISION   block %s   learn %s", Sophy.settings.block and "on" or "off", Sophy.settings.learn and "on" or "off"),
-		string.format("lead +%d  tail +%d  reach %.1f (+%.1f)", Brain.leadBias * 1000, Brain.tailBias * 1000, range, Brain.rangeBonus),
-		string.format("hits %d  adapted %d  learned %d  watching %d", Brain.hits, Brain.adapted, found, #Brain.recent),
-		string.format("dashes known %d  front blocked %d", dashesKnown, Sophy.frontCount),
-		Block.holding and "block: UP" or "block: down",
+		string.format("<b>SOPHY VISION</b>   %s  %s  %s  %s  %s  %s", chip("shove", "shove"), chip("consec", "string"), chip("block", "block"), chip("front", "front"), chip("train", "train"), chip("learn", "learn")),
+		string.format("<font color=\"#%s\">next  %s</font>", TONES.info, upcoming),
+		string.format("lead +%d  tail +%d  reach %.1f (+%.1f)  string %.1f", Brain.leadBias * 1000, Brain.tailBias * 1000, range, Brain.rangeBonus, consecReach()),
+		string.format("hits %d  adapted %d  learned %d  dashes %d  odd %d", Brain.hits, Brain.adapted, found, dashesKnown, Brain.outliers),
+		string.format("front blocks %d  training %d/%d  hold +%d ms", Sophy.frontCount, math.min(Brain.frontBlocks, FRONT_GRAD), FRONT_GRAD, Brain.frontSlack * 1000),
+		Block.holding and string.format('<font color="#%s"><b>BLOCK UP</b></font>', TONES.good) or '<font color="#6b6b78">block down</font>',
 		"",
 	}
 
 	for _, event in ipairs(Vision.events) do
-		table.insert(lines, event.text)
+		table.insert(lines, string.format('<font color="#%s">%s</font>', TONES[event.tone] or TONES.info, event.text))
 	end
 
 	Vision.panel.Text = table.concat(lines, "\n")
@@ -2339,6 +3140,10 @@ function Gui.tick(now)
 	end
 
 	Gui.statsAt = now
+	if Gui.brainText and Gui.tabs.Brain.page.Visible then
+		Gui.brainText.Text = Brain.report()
+	end
+
 	Gui.stats.Text = string.format("shove  %d\nconsecutive  %d\nm1 block  %d\nside dash  %d\nbrain  %d hits  %d new  %d adapted\nlead +%d  tail +%d  reach +%.1f\n%s", Sophy.shoveCount, Sophy.consecCount, Sophy.blockCount, Sophy.dashCount, Brain.hits, Brain.promoted, Brain.adapted, Brain.leadBias * 1000, Brain.tailBias * 1000, Brain.rangeBonus, (Dash.info or "") .. "\n" .. (Dash.lastAnim or ""))
 end
 
@@ -2373,6 +3178,10 @@ local function bindKeys()
 			return
 		end
 
+		if Gui.bind(input.KeyCode) then
+			return
+		end
+
 		local key = input.KeyCode
 		if key == DASH_INPUT and Sophy.settings.dash and (userInputService:IsKeyDown(Enum.KeyCode.A) or userInputService:IsKeyDown(Enum.KeyCode.D)) then
 			Dash.start("Q side")
@@ -2380,22 +3189,15 @@ local function bindKeys()
 
 		if key == MENU_KEY then
 			Gui.window.Visible = not Gui.window.Visible
-		elseif key == SHOVE_KEY then
-			Sophy.toggle("shove")
-		elseif key == CONSEC_KEY then
-			Sophy.toggle("consec")
-		elseif key == BLOCK_TOGGLE_KEY then
-			Sophy.toggle("block")
-		elseif key == DASH_KEY then
-			Sophy.toggle("dash")
-		elseif key == LEARN_KEY then
-			Sophy.toggle("learn")
-		elseif key == FRONT_KEY then
-			Sophy.toggle("front")
-		elseif key == VISION_KEY then
-			Sophy.toggle("vision")
 		elseif key == PANIC_KEY then
 			Sophy.detach()
+		else
+			for _, name in ipairs(KEY_FEATURES) do
+				if Keys[name] and Keys[name] == key then
+					Sophy.toggle(name)
+					break
+				end
+			end
 		end
 	end)
 end
@@ -2408,6 +3210,7 @@ local function onStep()
 	guard("consecutive", Consec.step, now)
 	guard("swings", Swings.step, now)
 	guard("dash", Dash.step, now)
+	guard("motion", Enemies.track, now)
 	guard("moves", Moves.step, now)
 	guard("front", Front.step, now)
 	guard("hold", Block.update, now)
